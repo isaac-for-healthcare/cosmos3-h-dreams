@@ -43,6 +43,15 @@ from cosmos3_h_dreams import headset_server as server_module
 
 pytestmark = pytest.mark.ci_cpu
 
+AUTH_TOKEN = "test-token-0123456789abcdef"
+
+
+def _authed_client(app) -> TestClient:
+    """Test client that presents the server's auth token on every request."""
+    return TestClient(
+        TestServer(app), headers={"Authorization": f"Bearer {AUTH_TOKEN}"}
+    )
+
 
 def test_mjpeg_stream_does_not_load_webrtc_or_gpl_codecs() -> None:
     """Exercise real MJPEG conversion in a fresh process with WebRTC blocked."""
@@ -94,7 +103,11 @@ def test_mjpeg_stream_does_not_load_webrtc_or_gpl_codecs() -> None:
                     ),
                     frames=LatestHeadsetFrames(fps=10),
                 )
-                async with TestClient(TestServer(create_app(manager))) as client:
+                token = 'test-token-0123456789abcdef'
+                app = create_app(manager, auth_token=token)
+                async with TestClient(
+                    TestServer(app), headers={'Authorization': f'Bearer {token}'},
+                ) as client:
                     for route in ('/headset/offer', '/viewer/offer'):
                         response = await client.post(
                             route, json={'sdp': 'offer', 'type': 'offer'},
@@ -295,7 +308,7 @@ def test_mjpeg_streams_generated_frames_to_multiple_viewers_and_closes(
             frames=LatestHeadsetFrames(fps=10),
             display_fps=30,
         )
-        async with TestClient(TestServer(create_app(manager))) as client:
+        async with _authed_client(create_app(manager, auth_token=AUTH_TOKEN)) as client:
             for path in ("/headset", "/viewer"):
                 page = await client.get(path)
                 assert 'data-transport="mjpeg"' in await page.text()
@@ -607,7 +620,7 @@ def test_headset_page_and_offer_boundary(monkeypatch, namespace_package) -> None
 
     async def check() -> None:
         manager = FakeManager()
-        async with TestClient(TestServer(create_app(manager))) as client:
+        async with _authed_client(create_app(manager, auth_token=AUTH_TOKEN)) as client:
             page = await client.get("/headset")
             assert page.status == 200
             assert "Enter VR" in await page.text()
@@ -674,7 +687,7 @@ def test_model_startup_status_is_served_while_loading(fail):
     async def check():
         manager = HeadsetServer(session=Session(), frames=LatestHeadsetFrames(fps=10))
         try:
-            async with TestClient(TestServer(create_app(manager))) as client:
+            async with _authed_client(create_app(manager, auth_token=AUTH_TOKEN)) as client:
                 assert await asyncio.to_thread(entered.wait, 2)
                 response = await client.get("/healthz")
                 assert response.headers["Cache-Control"] == "no-store"
@@ -727,7 +740,8 @@ def test_scene_gallery_serves_only_configured_frames(tmp_path):
             pass
 
     async def check():
-        async with TestClient(TestServer(create_app(Manager()))) as client:
+        app = create_app(Manager(), auth_token=AUTH_TOKEN)
+        async with _authed_client(app) as client:
             for page_name in ("headset", "viewer"):
                 page = await (await client.get(f"/{page_name}")).text()
                 assert "Scene gallery" in page

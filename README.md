@@ -55,11 +55,14 @@ uv run --no-sync cosmos3-h-dreams-run headset \
 ```
 
 The server binds to `127.0.0.1` by default; `--host 0.0.0.0` makes it reachable from the LAN.
+Every page and endpoint requires an access token. The server prints one at startup, or you
+can choose your own (16+ characters) with `export COSMOS3_H_DREAMS_AUTH_TOKEN=<token>`
+before launching.
 
-Open `https://<server-LAN-IP>:8443/headset` in the headset browser, accept the certificate
-warning, and select **Enter VR**. Wait for model loading and compilation, then
+Open `https://<server-LAN-IP>:8443/headset?token=<token>` in the headset browser, accept the
+certificate warning, and select **Enter VR**. Wait for model loading and compilation, then
 track both controllers, release the triggers, and hold still for calibration.
-Open `https://<server-LAN-IP>:8443/viewer` on a PC to watch the same simulation.
+Open `https://<server-LAN-IP>:8443/viewer?token=<token>` on a PC to watch the same simulation.
 
 The example uses two denoising steps, TAEHV decoding, compiled FadeMem caching,
 and HTTPS/MJPEG video.
