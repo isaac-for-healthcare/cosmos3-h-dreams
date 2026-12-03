@@ -111,13 +111,21 @@ def test_both_yaml_presets_and_cli_overrides(tmp_path, monkeypatch):
             load_cert_chain=lambda *args: certificates.append(args)
         ),
     )
-    monkeypatch.setattr(headset_server, "create_app", lambda manager: manager)
+    tokens = []
+    monkeypatch.delenv("COSMOS3_H_DREAMS_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(
+        headset_server,
+        "create_app",
+        lambda manager, *, auth_token: tokens.append(auth_token) or manager,
+    )
     managers = []
     monkeypatch.setattr(
         headset_server.web, "run_app", lambda manager, **_: managers.append(manager)
     )
     headset_server.main()
     (manager,) = managers
+    (token,) = tokens
+    assert len(token) >= 32
     assert certificates == [(str(tmp_path / "cert.pem"), str(tmp_path / "key.pem"))]
     assert manager.display_fps == 17
     assert manager.frames._period_ns == round(1e9 / 30)

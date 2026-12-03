@@ -126,8 +126,26 @@ Use `cosmos3-h-dreams-run --help` for launcher help, or
 an existing checkout, run the installation command again to install the launcher
 before using `uv run --no-sync`.
 
-The server binds to `0.0.0.0:8443` by default. Open
-`https://<server-LAN-IP>:8443/headset` in the headset browser and select **Enter VR**.
+The server binds to `127.0.0.1:8443` by default, so it is only reachable from the
+server itself. For direct LAN access from the headset, start it with
+`--host 0.0.0.0`, then open `https://<server-LAN-IP>:8443/headset?token=<token>` in the
+headset browser and select **Enter VR**. Remote access over an SSH tunnel is described
+under [Video transport and remote access](#video-transport-and-remote-access).
+
+#### Access token
+
+Every route, including `/healthz`, requires a shared-secret token. Set
+`COSMOS3_H_DREAMS_AUTH_TOKEN` to a value of 16-256 characters from `A-Z a-z 0-9 . _ ~ -`
+to keep the same token across restarts. If it is unset, the server generates a random
+token at startup and prints it. The token is read only from the environment, not from
+the command line or session YAML, so it stays out of shell history and committed files.
+
+Open `/headset?token=<token>` or `/viewer?token=<token>` once. The server stores the token
+in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie for 12 hours and redirects to the page
+without the token in the URL. Scripts and tools can send `Authorization: Bearer <token>`
+instead. A generated token changes on every restart, so set the environment variable to a
+short memorable value if you will type the URL on the headset.
+
 The initial image is displayed during startup. Compiled configurations run
 warmup before accepting live input; the page reports loading, compilation, and
 readiness. The first startup with a cold compiler cache can take time.
@@ -137,7 +155,7 @@ A stable pose is captured after 0.3 seconds within the configured movement
 thresholds. One headset controls a session. A disconnect clears calibration;
 reconnecting requires calibration again.
 
-Open `https://<server-LAN-IP>:8443/viewer` on a PC to watch without taking control.
+Open `https://<server-LAN-IP>:8443/viewer?token=<token>` on a PC to watch without taking control.
 One PC viewer is supported. Both pages provide a scene gallery when multiple
 initial frames are configured. Switching scenes keeps weights loaded and resets
 generation history and calibration.
@@ -202,8 +220,9 @@ ssh -N -o ExitOnForwardFailure=yes \
 ```
 
 Allow inbound TCP 8443 on that PC, use a certificate covering `<PC-LAN-IP>`, and
-open `https://<PC-LAN-IP>:8443/headset` on the headset. Slow viewers skip frames
-rather than accumulating an unbounded queue.
+open `https://<PC-LAN-IP>:8443/headset?token=<token>` on the headset. The tunnel
+exposes the port on the PC's LAN address, and the access token still protects it.
+Slow viewers skip frames rather than accumulating an unbounded queue.
 
 ## Performance and diagnostics
 

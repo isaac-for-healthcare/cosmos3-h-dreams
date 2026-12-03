@@ -46,6 +46,7 @@ from .config import COSMOS3_H_DREAMS_PRESETS, Cosmos3HDreamsConfig
 from .headset import HeadsetActionSource
 from .session import Cosmos3HDreamsSession
 from .session_config import load_session_config
+from .web_auth import AUTH_TOKEN_ENV, auth_middleware, resolve_auth_token
 
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -424,9 +425,14 @@ class HeadsetServer:
             )
 
 
-def create_app(manager: HeadsetServer) -> web.Application:
-    """Serve the headset page, controller socket, and MJPEG video."""
-    app = web.Application(client_max_size=64 * 1024)
+def create_app(manager: HeadsetServer, *, auth_token: str) -> web.Application:
+    """Serve the headset page, controller socket, and MJPEG video.
+
+    Every route requires ``auth_token`` (see :mod:`.web_auth`).
+    """
+    app = web.Application(
+        client_max_size=64 * 1024, middlewares=[auth_middleware(auth_token)]
+    )
 
     async def page(_: web.Request) -> web.Response:
         body = (_WEB_DIR / "headset.html").read_text()
@@ -629,7 +635,11 @@ def main(argv: list[str] | None = None) -> None:
             "and --fps match flashdreams-run cosmos3-h-dreams."
         ),
     )
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Interface to bind (use 0.0.0.0 to accept LAN connections)",
+    )
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--cert", required="cert" not in headset_defaults)
     parser.add_argument("--key", required="key" not in headset_defaults)
@@ -654,6 +664,10 @@ def main(argv: list[str] | None = None) -> None:
     network, model_args = parser.parse_known_args(argv)
     if not 1 <= network.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+    try:
+        auth_token, token_generated = resolve_auth_token()
+    except ValueError as error:
+        parser.error(str(error))
     if network.display_fps <= 0:
         parser.error("--display-fps must be positive")
     if network.headset_input_fps is not None and (
@@ -722,10 +736,30 @@ def main(argv: list[str] | None = None) -> None:
         f"video presentation: {network.display_fps} fps; "
         f"overlap playback: {network.overlap_playback}"
     )
-    print(f"Open https://<workstation-LAN-IP>:{network.port}/headset in the headset browser")
-    print(f"Open https://<workstation-LAN-IP>:{network.port}/viewer on a PC")
+    if network.host in {"127.0.0.1", "localhost", "::1"}:
+        print(
+            f"[headset-mjpeg] bound to {network.host} (local only); "
+            "pass --host 0.0.0.0 to accept LAN connections"
+        )
+    token_hint = auth_token if token_generated else f"<{AUTH_TOKEN_ENV}>"
+    if token_generated:
+        print(
+            "[headset-mjpeg] generated an access token for this run; "
+            f"set {AUTH_TOKEN_ENV} to reuse one"
+        )
+    print(
+        f"Open https://<workstation-LAN-IP>:{network.port}/headset?token={token_hint} "
+        "in the headset browser"
+    )
+    print(
+        f"Open https://<workstation-LAN-IP>:{network.port}/viewer?token={token_hint} "
+        "on a PC"
+    )
     web.run_app(
-        create_app(manager), host=network.host, port=network.port, ssl_context=tls
+        create_app(manager, auth_token=auth_token),
+        host=network.host,
+        port=network.port,
+        ssl_context=tls,
     )
 
 
