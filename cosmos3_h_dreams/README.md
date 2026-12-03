@@ -126,8 +126,11 @@ Use `cosmos3-h-dreams-run --help` for launcher help, or
 an existing checkout, run the installation command again to install the launcher
 before using `uv run --no-sync`.
 
-The server binds to `0.0.0.0:8443` by default. Open
-`https://<server-LAN-IP>:8443/headset` in the headset browser and select **Enter VR**.
+The server binds to `127.0.0.1:8443` by default, so it is only reachable from the
+server itself. For direct LAN access from the headset, start it with
+`--host 0.0.0.0`, then open `https://<server-LAN-IP>:8443/headset` in the headset
+browser and select **Enter VR**. Remote access over an SSH tunnel is described
+under [Video transport and remote access](#video-transport-and-remote-access).
 The initial image is displayed during startup. Compiled configurations run
 warmup before accepting live input; the page reports loading, compilation, and
 readiness. The first startup with a cold compiler cache can take time.

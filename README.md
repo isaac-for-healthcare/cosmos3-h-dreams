@@ -50,8 +50,11 @@ openssl req -x509 -newkey rsa:2048 -nodes \
 ```bash
 uv run --no-sync cosmos3-h-dreams-run headset \
   --session-config cosmos3_h_dreams/configs/real_time_2steps.yaml \
-  --checkpoint PATH/TO/CHECKPOINT/c3-h-d_2-step_model_bf16.safetensors
+  --checkpoint PATH/TO/CHECKPOINT/c3-h-d_2-step_model_bf16.safetensors \
+  --host 0.0.0.0
 ```
+
+The server binds to `127.0.0.1` by default; `--host 0.0.0.0` makes it reachable from the LAN.
 
 Open `https://<server-LAN-IP>:8443/headset` in the headset browser, accept the certificate
 warning, and select **Enter VR**. Wait for model loading and compilation, then
