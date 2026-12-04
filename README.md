@@ -54,7 +54,7 @@ uv run --no-sync cosmos3-h-dreams-run headset \
   --host 0.0.0.0
 ```
 
-The server binds to `127.0.0.1` by default; `--host 0.0.0.0` makes it reachable from the LAN.
+The server binds to `127.0.0.1` by default, and `--host 0.0.0.0` makes it reachable from the LAN. See [Security Limitations](README.md#security-limitations) to understand what this implies.
 
 Open `https://<server-LAN-IP>:8443/headset` in the headset browser, accept the certificate
 warning, and select **Enter VR**. Wait for model loading and compilation, then
@@ -121,6 +121,17 @@ NVIDIA copyright; its copy is included for the package build at
 [cosmos3_h_dreams/LICENSE](cosmos3_h_dreams/LICENSE). See
 [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) for attribution.
 Downloaded model assets retain their own license terms.
+
+## Security limitations
+**Security limitation:** The headset server has no client authentication or
+endpoint access control. The LAN command in [3. Start the simulation](README.md#3-start-the-simulation) allows any client that can reach
+the server to view video and scene images, inject controller input, change scenes,
+or block the operator by occupying the single controller connection. TLS encrypts
+traffic but does not authorize clients. Use only for simulation on an isolated
+network with trusted devices, and restrict inbound access to intended clients
+with a firewall. Do not expose the service to the internet or use it to control
+real surgical hardware or support clinical decisions. See
+[headset server security limitations](SECURITY.md#headset-server-security-limitations).
 
 ## Automatically retrieved materials
 
