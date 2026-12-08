@@ -210,11 +210,14 @@ rather than accumulating an unbounded queue.
 
 ## Performance and diagnostics
 
-Append `--profile` to record stage timings, or `--print-actions` to the headset
-command to log normalized action rows and sampled controller poses. Action rows
-are consumed and printed in chunks. Profiling synchronizes GPU work and can
-change performance; compare steady-state runs after compilation and cache fill,
-then repeat without profiling.
+Append `--profile` to record model stages with CUDA events. The headset command
+also adds a small JPEG frame marker and records XR draw submission. The measured
+steady interval starts after compilation and cache fill. See the
+[profiling baseline](../docs/realtime-profiling-plan.md) for the procedure and
+profile-on versus profile-off measurements.
+
+Append `--print-actions` to the headset command to log normalized action rows
+and sampled controller poses in chunks.
 
 On CUDA, `--profile` also reports peak and time-weighted average VRAM allocated
 and reserved by PyTorch, including weights, KV cache, and decoder memory. Peaks
