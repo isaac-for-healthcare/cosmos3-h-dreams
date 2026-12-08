@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 import ssl
 import threading
 import time
@@ -39,11 +40,12 @@ from flashdreams.serving.realtime.media import (
 )
 
 from cosmos3_h_dreams._runtime.hand_client.source import Observation
-from cosmos3_h_dreams._runtime.headset_controller import parse_xr_frame
+from cosmos3_h_dreams._runtime.headset_controller import PROFILE_SAMPLE_KEYS, parse_xr_frame
 
 from .app import Cosmos3HDreamsApplication
 from .config import COSMOS3_H_DREAMS_PRESETS, Cosmos3HDreamsConfig
 from .headset import HeadsetActionSource
+from .profiling import ServingProfile, emit, mark_frame
 from .session import Cosmos3HDreamsSession
 from .session_config import load_session_config
 
@@ -93,6 +95,11 @@ class LatestHeadsetFrames:
         frame = parse_xr_frame(payload)
         if frame is None:
             return False
+        if isinstance(payload, dict):
+            for key in PROFILE_SAMPLE_KEYS:
+                value = payload.get(key)
+                if type(value) is int and 0 <= value < 2**53:
+                    frame[key] = value
         for side in ("left", "right"):
             controller = frame.get(side)
             if controller is not None and any(
@@ -129,7 +136,9 @@ class MjpegFrames:
 
     def prepare_result_frames(self, result: StepResult) -> tuple[Any, ...]:
         video = result.video_chunk
-        return tuple(
+        timing = result.metadata.get("profile_timing")
+        started = time.perf_counter() if timing else None
+        frames = tuple(
             rgb_array_to_uint8_frames(
                 video,
                 layout=result.layout,
@@ -137,6 +146,10 @@ class MjpegFrames:
                 sync_device=True,
             )
         )
+        if timing:
+            timing.transfer = (started, time.perf_counter())
+        return frames
+
 
 class HeadsetServer:
     """Bind one headset browser to the existing model session and video track."""
@@ -160,6 +173,7 @@ class HeadsetServer:
         self.frames = frames
         self.display_fps = display_fps
         self.overlap_playback = overlap_playback
+        self._profile_control = getattr(session, "profile_control", False)
         self._last_publish_s: float | None = None
         self._jpeg: bytes | None = None
         self._jpeg_version = 0
@@ -171,6 +185,9 @@ class HeadsetServer:
         self._producer: asyncio.Task[None] | None = None
         self._closed = False
         self.runtime_ready = False
+        self._profile: ServingProfile | None = None
+        self._profile_epoch = 0
+        self._next_frame_id = 1
 
     async def start(self) -> None:
         """Load the model and begin the asynchronous generation loop."""
@@ -196,9 +213,7 @@ class HeadsetServer:
         if self.source is not None:
             self.source.close()
         if self._producer is not None:
-            self._producer.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._producer
+            await self._producer
         await self.reset_video()
         if self.socket is not None:
             await self.socket.close()
@@ -213,6 +228,16 @@ class HeadsetServer:
             self._jpeg_version += 1
             self._jpeg_changed.notify_all()
         self.track = None
+        await self._reset_profile()
+
+    async def _reset_profile(self, *, connected=False) -> None:
+        if self._profile:
+            self._profile.report()
+            self._profile = None
+        if connected and self.socket is not None and self.session.config.profile:
+            self._profile_epoch += 1
+            self._profile = ServingProfile(self._profile_epoch, self._next_frame_id)
+            await self.socket.send_json({"type": "profile_start", "epoch": self._profile_epoch})
 
     async def select_scene(self, name: str) -> None:
         """Request a scene change at the next generation boundary."""
@@ -258,6 +283,7 @@ class HeadsetServer:
                     else:
                         self.frames.clear()
                         self.active_scene = name
+                        await self._reset_profile(connected=True)
                         async with self._jpeg_changed:
                             self._jpeg = None
                             self._jpeg_version += 1
@@ -302,6 +328,7 @@ class HeadsetServer:
                     )
                 )
                 cycle_started = time.perf_counter()
+                profile = self._profile
                 try:
                     result = await asyncio.to_thread(self.session.step, window)
                 except RuntimeError:
@@ -316,19 +343,48 @@ class HeadsetServer:
                         await playback
                     playback = None
                     self._last_publish_s = None
+                if result.metadata.get("profile_reset"):
+                    self.frames.clear()
+                    await self._reset_profile(connected=True)
+                    profile = self._profile
                 if self.track is track and self._ready.is_set():
+                    timing = result.metadata.get("profile_timing")
+                    frame_ids = None
+                    if timing and profile is not None and profile is self._profile:
+                        frame_ids = range(self._next_frame_id, self._next_frame_id + result.frame_count)
+                        self._next_frame_id = frame_ids.stop
+                        for frame_id in frame_ids:
+                            profile.frames[frame_id] = {
+                                "step": result.step_index,
+                                "samples": result.metadata["profile_actions"],
+                                "steady": result.metadata["profile_steady"],
+                            }
+                        emit("frame_ids", epoch=profile.epoch, step=result.step_index,
+                             first_frame_id=frame_ids.start, count=len(frame_ids),
+                             action_samples=result.metadata["profile_actions"])
                     frames = await asyncio.to_thread(
                         track.prepare_result_frames, result
                     )
                     if self._scene_request is not None:
                         continue
                     prepared = time.perf_counter()
+                    if frame_ids is not None:
+                        rgb_bounds = timing.rgb_bounds()
+                        transfer_started, transfer_finished = timing.transfer
+                        if result.metadata["profile_steady"]:
+                            profile.measure(
+                                "conversion_and_host_transfer",
+                                max(0, transfer_finished - max(transfer_started, sum(rgb_bounds) / 2)),
+                            )
+                        for frame_id in frame_ids:
+                            profile.frames[frame_id]["rgb_bounds"] = rgb_bounds
                     if playback is not None:
                         await playback
                     if self.track is track and self._ready.is_set():
                         # Keep only the playing block and one prepared block.
                         publish = self._publish_mjpeg(
-                            track, result, frames, cycle_started, prepared
+                            track, result, frames, cycle_started, prepared,
+                            profile=profile, frame_ids=frame_ids,
                         )
                         if self.overlap_playback:
                             playback = asyncio.create_task(publish)
@@ -359,9 +415,13 @@ class HeadsetServer:
         frames: tuple[Any, ...],
         cycle_started: float,
         prepared: float,
+        *,
+        profile: ServingProfile | None = None,
+        frame_ids: range | None = None,
     ) -> None:
         """Publish one block in order, pacing frames at the display rate."""
         playback_started = time.perf_counter()
+        publication_intervals = []
         jpeg_s = 0.0
         boundary_s = None
         pose_age = "n/a"
@@ -370,16 +430,26 @@ class HeadsetServer:
             capture_span = f"{(result.metadata['action_capture_ns'] - result.metadata['action_first_capture_ns']) / 1e6:.1f}ms"
         for index, frame in enumerate(frames):
             if (
-                self.track is not track
+                self._closed or self.track is not track
                 or not self._ready.is_set()
                 or self._scene_request is not None
             ):
                 return
             started = asyncio.get_running_loop().time()
-            jpeg = await asyncio.to_thread(encode_rgb_frame_to_jpeg, frame)
+            frame_id = frame_ids[index] if frame_ids is not None else 0
+            if profile is not None:
+                def encode():
+                    marked = mark_frame(frame, frame_id)
+                    before = time.perf_counter()
+                    jpeg = encode_rgb_frame_to_jpeg(marked)
+                    return jpeg, time.perf_counter() - before
+
+                jpeg, encode_s = await asyncio.to_thread(encode)
+            else:
+                jpeg = await asyncio.to_thread(encode_rgb_frame_to_jpeg, frame)
             jpeg_s += asyncio.get_running_loop().time() - started
             if (
-                self.track is not track
+                self._closed or self.track is not track
                 or not self._ready.is_set()
                 or self._scene_request is not None
             ):
@@ -391,19 +461,29 @@ class HeadsetServer:
                 self._jpeg_version += 1
                 self._jpeg_changed.notify_all()
             published = time.perf_counter()
+            if frame_id:
+                frame_profile = profile.frames[frame_id]
+                frame_profile["published"] = published
+                if frame_profile["steady"]:
+                    profile.measure("jpeg_encode", encode_s)
+                    if profile.last_published is not None:
+                        profile.measure("publication_interval", published - profile.last_published)
+                profile.last_published = published
             if index == 0 and result.metadata.get("action_capture_ns") is not None:
                 pose_age = f"{(published - result.metadata['action_capture_ns'] / 1e9) * 1e3:.1f}ms"
             if index == 0 and self._last_publish_s is not None:
                 boundary_s = published - self._last_publish_s
+            if self._profile_control and self._last_publish_s is not None:
+                publication_intervals.append(published - self._last_publish_s)
             self._last_publish_s = published
-            await asyncio.sleep(
-                max(
-                    0,
-                    1 / self.display_fps
-                    - (asyncio.get_running_loop().time() - started),
-                )
-            )
-        if self.session.config.profile and result.metadata.get("action_rows"):
+            pacing = max(0, 1 / self.display_fps - (asyncio.get_running_loop().time() - started))
+            await asyncio.sleep(pacing)
+            if frame_id and frame_profile["steady"]:
+                profile.measure("publication_pacing", time.perf_counter() - published)
+        if self._profile_control and result.metadata.get("profile_steady"):
+            emit("publication_control", step=result.step_index, frames=len(frames),
+                 intervals_s=publication_intervals)
+        if self.session.config.profile and result.metadata.get("action_rows") and profile is None:
             finished = time.perf_counter()
             metrics = result.metrics
             print(
@@ -472,15 +552,17 @@ def create_app(manager: HeadsetServer) -> web.Application:
         if manager.socket is not None:
             raise web.HTTPConflict(reason="A Headset browser is already connected")
         ws = web.WebSocketResponse(max_msg_size=64 * 1024, heartbeat=5.0)
-        await ws.prepare(request)
         manager.socket = ws
-        manager.frames.clear()
-        if manager.source is not None:
-            manager.source.reset_calibration()
-        manager.track = MjpegFrames()
-        manager._ready.set()
         try:
+            await ws.prepare(request)
+            manager.frames.clear()
+            if manager.source is not None:
+                manager.source.reset_calibration()
+            manager.track = MjpegFrames()
+            await manager._reset_profile(connected=True)
+            manager._ready.set()
             async for message in ws:
+                received_s = time.perf_counter()
                 if message.type != WSMsgType.TEXT:
                     continue
                 try:
@@ -490,18 +572,40 @@ def create_app(manager: HeadsetServer) -> web.Application:
                     if payload.get("type") == "reset":
                         if manager.source is not None:
                             manager.source.request_restart()
+                    elif payload.get("type") == "profile_clock" and manager._profile:
+                        profile = manager._profile
+                        sent = payload.get("sent")
+                        if (payload.get("epoch") == profile.epoch and
+                            type(sent) in (float, int) and 0 <= sent < 1e9):
+                            server_send = time.perf_counter()
+                            profile.clock_requests.append((sent, received_s, server_send))
+                            await ws.send_json({"type": "profile_clock", "epoch": profile.epoch,
+                                                "sent": sent})
+                    elif payload.get("type") == "profile_draws" and manager._profile:
+                        manager._profile.accept(payload)
+                    elif payload.get("type") == "profile_browser" and manager._profile:
+                        hz = payload.get("xr_display_hz")
+                        if payload.get("epoch") == manager._profile.epoch:
+                            emit("browser", epoch=manager._profile.epoch,
+                                 user_agent=request.headers.get("User-Agent"),
+                                 xr_display_hz=hz if type(hz) in (int, float) and 0 < hz <= 1000 else None)
                     else:
+                        if manager._profile is None or payload.get("epoch") != manager._profile.epoch:
+                            for key in PROFILE_SAMPLE_KEYS:
+                                payload.pop(key, None)
                         manager.frames.push(payload)
                 except (ValueError, TypeError, KeyError):
                     await ws.send_json(
                         {"type": "error", "message": "Invalid controller frame"}
                     )
         finally:
-            manager.socket = None
             manager.frames.clear()
             if manager.source is not None:
                 manager.source.reset_calibration()
-            await manager.reset_video()
+            try:
+                await manager.reset_video()
+            finally:
+                manager.socket = None
         return ws
 
     async def video(request: web.Request) -> web.StreamResponse:
@@ -684,6 +788,7 @@ def main(argv: list[str] | None = None) -> None:
     application.init(["--headset", *model_defaults, *model_args])
     session = application.create_session()
     config = session.config
+    profile_launch = session.profile_launch
     input_fps = (
         network.headset_input_fps if network.headset_input_fps is not None else config.fps
     )
@@ -704,6 +809,12 @@ def main(argv: list[str] | None = None) -> None:
     if any(scene.actions is not None for scene in application.scenes.values()):
         parser.error("Headset server scenes must use live controller input, not actions")
     session = Cosmos3HDreamsSession(config=config, headset_source_factory=source_factory)
+    session.profile_launch.update(profile_launch)
+    session.profile_launch.update(
+        headset=os.environ.get("COSMOS3_H_DREAMS_PROFILE_HEADSET"),
+        headset_preset=headset_preset, input_fps=input_fps,
+        publication_fps=network.display_fps, overlap_playback=network.overlap_playback,
+    )
     manager = HeadsetServer(
         session=session,
         frames=frames,

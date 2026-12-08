@@ -156,7 +156,7 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             "--profile",
             action=argparse.BooleanOptionalAction,
             default=False,
-            help="Report stage timings, KV-cache memory, and whole-run peak/average CUDA allocator VRAM.",
+            help="Record model timing, VRAM, and headset XR draw submission when serving.",
         )
         if preset_name is not None:
             if preset_name not in COSMOS3_H_DREAMS_PRESETS:
@@ -203,6 +203,7 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             self.scenes[scene["name"]] = config
             self.scene_labels[scene["name"]] = scene["label"]
         self._config = next(iter(self.scenes.values()))
+        self._profile_launch = {"preset": preset_name, "session_config": selected.session_config}
 
     def create_session(self) -> Cosmos3HDreamsSession:
         """Create one uninitialized generation session."""
@@ -210,7 +211,9 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             raise RuntimeError(
                 "Cosmos3HDreamsApplication.init() must run before create_session()."
             )
-        return Cosmos3HDreamsSession(config=self._config)
+        session = Cosmos3HDreamsSession(config=self._config)
+        session.profile_launch.update(self._profile_launch)
+        return session
 
 
 def create_app() -> IFlashDreamsApplication:

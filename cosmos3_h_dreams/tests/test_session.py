@@ -15,6 +15,7 @@
 
 """CPU check for finite offline action replay."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -119,7 +120,8 @@ def test_profile_prints_first_and_steady_summary(
     scene = SimpleNamespace(fps=15.0, replay_actions=torch.zeros((24, 64)))
 
     class _ProfileRollout(_Rollout):
-        def step(self, actions: torch.Tensor, *, profile: bool = False):
+        def step(self, actions: torch.Tensor, *, profile: bool = False, timing=None):
+            assert timing is not None
             result = super().step(actions, profile=profile)
             self.last_timing = {"kv_cache_bytes": float(len(self.rows) * 2**20)}
             return result
@@ -141,6 +143,9 @@ def test_profile_prints_first_and_steady_summary(
 
         monkeypatch.setattr(torch.cuda, name, cuda_stat)
     monkeypatch.setattr(session_module, "prepare_scene", lambda *_args: scene)
+    monkeypatch.setattr(session_module, "manifest", lambda *_args, **_kwargs: None)
+    clock = session_module.GpuClock("cpu")
+    monkeypatch.setattr(session_module, "GpuClock", lambda _device: clock)
     session = Cosmos3HDreamsSession(
         config=Cosmos3HDreamsConfig(
             checkpoint="/checkpoint",
@@ -150,6 +155,7 @@ def test_profile_prints_first_and_steady_summary(
             prompt="A robot folds a towel.",
             device=device,
             profile=True,
+            window_frames=4,
         ),
         model_factory=lambda **_kwargs: _Model(rollout),
     )
@@ -163,9 +169,14 @@ def test_profile_prints_first_and_steady_summary(
     output = capsys.readouterr().out
     assert "=== Cosmos3-H-Dreams profile" in output
     assert "first total:" in output
-    assert "steady total_s:" in output
-    assert "step 1: total" in output
-    assert "KV cache 1.0 MiB" in output
+    records = [
+        json.loads(line.removeprefix("[profile] "))
+        for line in output.splitlines() if line.startswith("[profile] ")
+    ]
+    assert [record["steady"] for record in records if record["kind"] == "chunk"] == [False, True]
+    model_summary = records[-1]
+    assert model_summary["chunks"] == 1
+    assert model_summary["timings"]["actions_to_rgb"]["count"] == 1
     assert "KV cache: first 1.0 MiB | last 2.0 MiB | peak 2.0 MiB" in output
     if device == "cpu":
         assert not cuda_calls

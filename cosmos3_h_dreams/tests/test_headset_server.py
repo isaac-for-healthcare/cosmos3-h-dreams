@@ -78,7 +78,7 @@ def test_mjpeg_stream_does_not_load_webrtc_or_gpl_codecs() -> None:
                 video_chunk=video, layout='thwc', metadata={'action_rows': 1},
             )
             floating = SimpleNamespace(
-                video_chunk=video.float() / 127.5 - 1, layout='thwc',
+                video_chunk=video.float() / 127.5 - 1, layout='thwc', metadata={},
             )
             converted = MjpegFrames().prepare_result_frames(floating)[0]
             assert abs(int(converted[0, 0, 0]) - 220) <= 1
@@ -590,6 +590,7 @@ def test_headset_page_and_offer_boundary(monkeypatch, namespace_package) -> None
 
     class FakeManager:
         _ready = asyncio.Event()
+        _profile = None
         runtime_ready = False
         socket = None
         source = None
@@ -604,6 +605,9 @@ def test_headset_page_and_offer_boundary(monkeypatch, namespace_package) -> None
 
         async def reset_video(self) -> None:
             pass
+
+        async def _reset_profile(self, *, connected=False) -> None:
+            assert connected
 
     async def check() -> None:
         manager = FakeManager()

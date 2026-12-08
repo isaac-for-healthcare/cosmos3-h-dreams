@@ -264,7 +264,7 @@ class HeadsetActionSource:
                 self._calibration_fraction,
             )
 
-    def next_actions(self, rows: int) -> Tensor:
+    def next_actions(self, rows: int, *, captured: list[tuple[int, int]] | None = None) -> Tensor:
         """Return an action window from consecutive measured poses."""
         if rows < 1:
             raise ValueError("Headset action rows must be positive")
@@ -297,6 +297,14 @@ class HeadsetActionSource:
             reference_frame = self._action_reference_frame
             self.last_action_capture_ns = int(frames[-1]["client_capture_ns"])
             self.last_action_first_capture_ns = int(frames[1]["client_capture_ns"])
+            if captured is not None and all(
+                "profile_sample_id" in frame and "profile_capture_ns" in frame
+                for frame in frames
+            ):
+                captured.extend(
+                    (frame["profile_sample_id"], frame["profile_capture_ns"])
+                    for frame in frames
+                )
         actions = controller_frames_to_actions(
             frames,
             normalizer=self._normalizer,

@@ -218,7 +218,7 @@ def test_switch_discards_inflight_output_and_flushes_video():
 
         manager = HeadsetServer(
             session=SimpleNamespace(
-                config=SimpleNamespace(fps=10),
+                config=SimpleNamespace(fps=10, profile=False),
                 next_step_requirements=lambda: SimpleNamespace(input_frame_count=1),
                 step=step,
                 switch_scene=switch,

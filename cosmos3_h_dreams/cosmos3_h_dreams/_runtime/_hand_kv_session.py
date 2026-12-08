@@ -22,6 +22,7 @@ token space, and the chunk shares a single uniform timestep.
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -802,7 +803,7 @@ class HandKVSession:
         return h
 
     def _submit_refresh(
-        self, start: int, clean_vision: Tensor, action: Tensor, n_frames: int
+        self, start: int, clean_vision: Tensor, action: Tensor, n_frames: int, timing=None
     ) -> float:
         """Run the clean K/V write-back, on a side stream when one is configured.
 
@@ -813,7 +814,8 @@ class HandKVSession:
             Seconds spent submitting, which is not the cost of the write itself.
         """
         if self._cache_stream is None:
-            self._refresh_chunk(start, clean_vision, action, n_frames)
+            with timing.stage("cache_refresh") if timing else nullcontext():
+                self._refresh_chunk(start, clean_vision, action, n_frames)
             return 0.0
 
         submitted = time.perf_counter()
@@ -826,7 +828,8 @@ class HandKVSession:
         action_ref.record_stream(self._cache_stream)
         with torch.cuda.stream(self._cache_stream):
             self._cache_stream.wait_event(ready)
-            self._refresh_chunk(start, clean_ref, action_ref, n_frames)
+            with timing.stage("cache_refresh") if timing else nullcontext():
+                self._refresh_chunk(start, clean_ref, action_ref, n_frames)
             done.record(self._cache_stream)
         self._pending_cache.append((done, (clean_ref, action_ref)))
         self._pending_cache = [
@@ -1065,13 +1068,13 @@ class HandKVSession:
             torch.cuda.synchronize(self.device)
 
     @torch.no_grad()
-    def step(self, action_chunk: Tensor, *, profile: bool = False) -> list[Tensor]:
+    def step(self, action_chunk: Tensor, *, profile: bool = False, timing=None) -> list[Tensor]:
         """Denoise up to ``chunk_size`` frames driven by ``action_chunk``.
 
         Args:
             action_chunk: ``[n*tcf, 64]`` normalized, padded actions.
-            profile: Record per-stage durations in :attr:`last_timing`. Costs a
-                few device synchronizations, so it is off by default.
+            profile: Record diagnostic metrics in :attr:`last_timing`.
+            timing: Record live stage timings without synchronizing streams.
 
         Returns:
             The new clean latent frames, each ``[C, 1, H_lat, W_lat]``.
@@ -1084,7 +1087,8 @@ class HandKVSession:
         step_started = time.perf_counter()
         # Last step's write-back may still be in flight; this step's attention
         # reads the same buffer, so it has to be ordered behind it.
-        cache_wait_s = self.wait_for_pending_cache_update()
+        with timing.stage("cache_wait") if timing else nullcontext():
+            cache_wait_s = self.wait_for_pending_cache_update()
         rows = int(action_chunk.numel() // self.action_dim)
         if action_chunk.numel() % self.action_dim or rows == 0 or rows % self.tcf:
             raise ValueError(
@@ -1200,7 +1204,7 @@ class HandKVSession:
                 dtype=torch.float32,
             )
 
-        if profile:
+        if profile and timing is None:
             self._sync()
         denoise_started = time.perf_counter()
         if self.stream_cache is not None:
@@ -1282,27 +1286,30 @@ class HandKVSession:
             sample_type=self.sample_type,
             sde_noise_fn=sde_noise if self.sample_type == "sde" else None,
             fp32_math=True,
+            timing=timing,
         )
-        if profile:
+        if profile and timing is None:
             self._sync()
         denoised_at = time.perf_counter()
 
         clean_tokens = self._to_tokens(clean.detach())
         cache_submit_s = 0.0
         if self.cache_mode in {"block", "fademem"}:
-            cache_submit_s = self._submit_refresh(start, clean_tokens, actions, frames)
+            cache_submit_s = self._submit_refresh(start, clean_tokens, actions, frames, timing)
         else:
-            self._seed_chunk_cat(start, clean_tokens, actions, frames)
+            with timing.stage("cache_refresh") if timing else nullcontext():
+                self._seed_chunk_cat(start, clean_tokens, actions, frames)
         self._abs_frame += frames
         self._steps += 1
         self._prune_cache()
-        if profile:
+        if profile and timing is None:
             self._sync()
         seeded_at = time.perf_counter()
 
         frames_out = [clean[:, index : index + 1].detach() for index in range(frames)]
         if profile:
-            self._sync()
+            if timing is None:
+                self._sync()
             finished = time.perf_counter()
             # setup, denoise, cache and output partition the step exactly; the two
             # cache_update entries are components of setup and cache.

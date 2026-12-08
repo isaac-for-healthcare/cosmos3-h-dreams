@@ -20,6 +20,7 @@ The schedule for the interactive checkpoint is ``t_list=[1.0, 0.9375, 0.8333…,
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from itertools import pairwise
 
 import torch
@@ -40,6 +41,7 @@ def fixed_step_denoise(
     condition_reference: Tensor | None = None,
     condition_mask: Tensor | None = None,
     fp32_math: bool = False,
+    timing=None,
 ) -> Tensor:
     """Run the fixed-step denoise loop; returns the final clean latent.
 
@@ -71,42 +73,43 @@ def fixed_step_denoise(
 
     latent = noise.float() if fp32_math else noise
     for step_idx, (sigma_cur, sigma_next) in enumerate(pairwise(schedule)):
-        timestep = torch.tensor(
-            sigma_cur * num_train_timesteps,
-            device=latent.device,
-            dtype=torch.float32 if fp32_math else None,
-        )
-        v_pred = velocity_fn(latent, timestep)
-        if fp32_math:
-            # A Python float times a float32 tensor stays float32, so promoting
-            # the operands here keeps the whole step in float32.
-            latent = latent.float()
-            v_pred = v_pred.float()
-        x0_pred = latent - sigma_cur * v_pred
+        with timing.stage(f"denoise_{step_idx + 1}") if timing else nullcontext():
+            timestep = torch.tensor(
+                sigma_cur * num_train_timesteps,
+                device=latent.device,
+                dtype=torch.float32 if fp32_math else None,
+            )
+            v_pred = velocity_fn(latent, timestep)
+            if fp32_math:
+                # A Python float times a float32 tensor stays float32, so promoting
+                # the operands here keeps the whole step in float32.
+                latent = latent.float()
+                v_pred = v_pred.float()
+            x0_pred = latent - sigma_cur * v_pred
 
-        if sigma_next > 0:
-            if sample_type == "ode":
-                latent = latent + (sigma_next - sigma_cur) * v_pred
-            else:
-                if sde_noise_fn is not None:
-                    eps = sde_noise_fn(step_idx).to(
-                        device=x0_pred.device, dtype=x0_pred.dtype
-                    )
+            if sigma_next > 0:
+                if sample_type == "ode":
+                    latent = latent + (sigma_next - sigma_cur) * v_pred
                 else:
-                    eps = torch.randn(
-                        x0_pred.shape,
-                        device=x0_pred.device,
-                        dtype=x0_pred.dtype,
-                        generator=generator,
-                    )
-                latent = (1.0 - sigma_next) * x0_pred + sigma_next * eps
-        else:
-            latent = x0_pred
+                    if sde_noise_fn is not None:
+                        eps = sde_noise_fn(step_idx).to(
+                            device=x0_pred.device, dtype=x0_pred.dtype
+                        )
+                    else:
+                        eps = torch.randn(
+                            x0_pred.shape,
+                            device=x0_pred.device,
+                            dtype=x0_pred.dtype,
+                            generator=generator,
+                        )
+                    latent = (1.0 - sigma_next) * x0_pred + sigma_next * eps
+            else:
+                latent = x0_pred
 
-        if condition_reference is not None:
-            assert condition_mask is not None
-            ref = condition_reference.to(dtype=latent.dtype, device=latent.device)
-            m = condition_mask.to(dtype=latent.dtype, device=latent.device)
-            latent = m * ref + (1.0 - m) * latent
+            if condition_reference is not None:
+                assert condition_mask is not None
+                ref = condition_reference.to(dtype=latent.dtype, device=latent.device)
+                m = condition_mask.to(dtype=latent.dtype, device=latent.device)
+                latent = m * ref + (1.0 - m) * latent
 
     return latent

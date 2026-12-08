@@ -272,13 +272,18 @@ def test_headset_source_keeps_its_pose_anchor_across_chunks(
     )
     source._calibrated = True
     source._action_reference_frame = frames[0]
+    for index, frame in enumerate(frames):
+        frame.update(profile_sample_id=index, profile_capture_ns=index * 10)
     source._frames.extend(frames)
 
-    first = source.next_actions(2)
-    second = source.next_actions(2)
+    first_window, second_window = [], []
+    first = source.next_actions(2, captured=first_window)
+    second = source.next_actions(2, captured=second_window)
     source.reset_calibration()
     source.close()
 
+    assert first_window == [(0, 0), (1, 10), (2, 20)]
+    assert second_window == [(2, 20), (3, 30), (4, 40)]
     np.testing.assert_allclose(first[:, 0], (10.0, 20.0))
     np.testing.assert_allclose(second[:, 0], (30.0, 40.0))
     np.testing.assert_allclose(first[:, 9], (-2.0, -2.0))
