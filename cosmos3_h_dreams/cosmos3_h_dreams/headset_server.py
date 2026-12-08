@@ -629,7 +629,11 @@ def main(argv: list[str] | None = None) -> None:
             "and --fps match flashdreams-run cosmos3-h-dreams."
         ),
     )
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Interface to bind (use 0.0.0.0 to accept LAN connections)",
+    )
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--cert", required="cert" not in headset_defaults)
     parser.add_argument("--key", required="key" not in headset_defaults)
@@ -722,6 +726,11 @@ def main(argv: list[str] | None = None) -> None:
         f"video presentation: {network.display_fps} fps; "
         f"overlap playback: {network.overlap_playback}"
     )
+    if network.host in {"127.0.0.1", "localhost", "::1"}:
+        print(
+            f"[headset-mjpeg] bound to {network.host} (local only); "
+            "pass --host 0.0.0.0 to accept LAN connections"
+        )
     print(f"Open https://<workstation-LAN-IP>:{network.port}/headset in the headset browser")
     print(f"Open https://<workstation-LAN-IP>:{network.port}/viewer on a PC")
     web.run_app(
