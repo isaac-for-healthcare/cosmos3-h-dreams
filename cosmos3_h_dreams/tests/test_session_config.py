@@ -68,6 +68,8 @@ def test_yaml_paths_and_scene_defaults(tmp_path, monkeypatch):
         (lambda data: data["runtime"].update(chonk_size=2), "unknown runtime"),
         (lambda data: data["headset"].update(preset=23), "preset must"),
         (lambda data: data["headset"].update(display_fps=True), "integer"),
+        (lambda data: data["headset"].update(generation_lead_ms=-1), "nonnegative"),
+        (lambda data: data["headset"].update(dedicated_inference_thread=1), "boolean"),
         (lambda data: data["headset"].update(video_transport="mjpeg"), "unknown headset"),
         (lambda data: data["scenes"].append(dict(data["scenes"][0])), "unique"),
         (lambda data: data["scenes"][0].update(height=288), "unknown scene"),
@@ -84,7 +86,9 @@ def test_yaml_rejects_invalid_schema(tmp_path, change, match):
 
 
 def test_both_yaml_presets_and_cli_overrides(tmp_path, monkeypatch):
-    path, _ = _session_file(tmp_path)
+    path, data = _session_file(tmp_path)
+    data["headset"].update(deadline_pacing=True, generation_lead_ms=300)
+    path.write_text(yaml.safe_dump(data))
     monkeypatch.setattr(session_config_module, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(
         sys,
@@ -99,6 +103,9 @@ def test_both_yaml_presets_and_cli_overrides(tmp_path, monkeypatch):
             "headset-base",
             "--display-fps",
             "17",
+            "--generation-lead-ms",
+            "250",
+            "--dedicated-inference-thread",
             "--fps",
             "12",
         ],
@@ -120,6 +127,9 @@ def test_both_yaml_presets_and_cli_overrides(tmp_path, monkeypatch):
     (manager,) = managers
     assert certificates == [(str(tmp_path / "cert.pem"), str(tmp_path / "key.pem"))]
     assert manager.display_fps == 17
+    assert manager.deadline_pacing and manager.generation_lead_ms == 250
+    assert manager._inference_executor is not None
+    assert manager.session.profile_launch["dedicated_inference_thread"]
     assert manager.frames._period_ns == round(1e9 / 30)
     assert all(
         config.fps == 12 and config.chunk_size == 2

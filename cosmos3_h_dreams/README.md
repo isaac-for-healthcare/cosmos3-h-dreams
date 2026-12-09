@@ -233,11 +233,27 @@ eight actions. Acquiring measured poses at 30 Hz retimes those actions into the
 10 Hz model timeline; it does not establish physical motion parity. Increasing
 display FPS does not increase generation throughput or interpolate frames.
 
+The bundled browser pages request eager MJPEG headers so they can display the
+current image while the next frame is being generated. When the
+controller WebSocket has queued data, the browser skips that pose sample and
+tries again with fresh input on its next XR frame.
+
 Playback overlap is enabled by default. `--no-overlap-playback` selects sequential
-generation and playback. For MJPEG diagnostics, compare `input`, `generation`,
-`queue_wait`, and `boundary_interval` after warmup. `pose_age_first_frame` runs
-from server receipt of the newest pose in a block to its first JPEG publication;
-it excludes network delivery and headset rendering.
+generation and playback. Four options tune the headset server.
+
+- `--gpu-frame-conversion` converts floating-point CUDA output to 8-bit RGB before host transfer.
+- `--dedicated-inference-thread` keeps model work and frame conversion on one worker.
+- `--deadline-pacing` starts JPEG encoding ahead of publication and spaces frames from the last actual publication.
+- `--generation-lead-ms N` delays the next inference step until `N` milliseconds before the next block is due. Controller sampling continues during the delay. This option requires deadline pacing and playback overlap. Zero disables the delay. Choose a lead that covers any wait for controller input, generation and conversion with a margin for timing variation.
+
+For the 20 FPS, eight-frame RTX PRO 6000D setup, try `--generation-lead-ms 300`
+as a first trial. Each block has a 400 ms playback budget, and the measured
+median for actions ready through decoded RGB was about 240 ms. Check cadence
+and action latency to calibrate the remaining allowance on your system.
+
+To compare settings, enable one option at a time and run `--profile` on the
+same browser and network path. Compare publication-to-XR-draw latency, frame
+coverage and clock uncertainty alongside the newest-action-to-XR-draw latency.
 
 ### Cache options
 

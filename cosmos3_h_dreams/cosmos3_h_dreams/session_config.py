@@ -58,6 +58,9 @@ def load_session_config(path: Path) -> dict[str, Any]:
             "headset_input_fps",
             "overlap_playback",
             "gpu_frame_conversion",
+            "deadline_pacing",
+            "dedicated_inference_thread",
+            "generation_lead_ms",
             "print_actions",
         },
         "headset",
@@ -135,7 +138,14 @@ def load_session_config(path: Path) -> dict[str, Any]:
             raise ValueError(f"headset.{key} must be an integer")
         elif key == "headset_input_fps" and type(value) not in (float, int):
             raise ValueError("headset.headset_input_fps must be a number")
-        elif key in {"overlap_playback", "print_actions", "gpu_frame_conversion"} and type(value) is not bool:
+        elif key == "generation_lead_ms" and (
+            type(value) not in (float, int) or not isfinite(value) or value < 0
+        ):
+            raise ValueError("headset.generation_lead_ms must be finite and nonnegative")
+        elif key in {
+            "overlap_playback", "print_actions", "gpu_frame_conversion",
+            "deadline_pacing", "dedicated_inference_thread",
+        } and type(value) is not bool:
             raise ValueError(f"headset.{key} must be a boolean")
         elif key == "host" and not isinstance(value, str):
             raise ValueError(f"headset.{key} must be a string")
