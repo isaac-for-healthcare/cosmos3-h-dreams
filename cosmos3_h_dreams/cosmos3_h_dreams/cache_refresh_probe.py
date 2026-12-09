@@ -53,7 +53,7 @@ def main() -> None:
     np.save(args.output / "actions.npy", trajectory[indices])
     np.save(args.output / "static-actions.npy", np.repeat(trajectory[:1], 64, axis=0))
     config = Cosmos3HDreamsConfig(**{
-        **COSMOS3_H_DREAMS_PRESETS["wan-taehv-chunk2-2steps-fademem-compile"],
+        **COSMOS3_H_DREAMS_PRESETS["wan-taehv-chunk2-fademem-compile"],
         "checkpoint": args.checkpoint, "seed": args.seed,
         "initial_frame": Path("assets/example_data/scenes/example_frame.png"),
         "actions": args.output / "actions.npy",
