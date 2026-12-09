@@ -134,10 +134,16 @@ class LatestHeadsetFrames:
 class MjpegFrames:
     """Convert model frames for Pillow JPEG encoding."""
 
+    def __init__(self, *, gpu_frame_conversion: bool = False) -> None:
+        self.gpu_frame_conversion = gpu_frame_conversion
+
     def prepare_result_frames(self, result: StepResult) -> tuple[Any, ...]:
         video = result.video_chunk
         timing = result.metadata.get("profile_timing")
         started = time.perf_counter() if timing else None
+        if self.gpu_frame_conversion and video.is_cuda and video.is_floating_point():
+            # Match the host float32 scaling and transfer one byte per channel.
+            video = ((video.float() + 1.0) / 2.0 * 255.0).clamp(0, 255).byte()
         frames = tuple(
             rgb_array_to_uint8_frames(
                 video,
@@ -161,6 +167,7 @@ class HeadsetServer:
         frames: LatestHeadsetFrames,
         display_fps: int = 30,
         overlap_playback: bool = True,
+        gpu_frame_conversion: bool = False,
         scenes: dict[str, Cosmos3HDreamsConfig] | None = None,
         scene_labels: dict[str, str] | None = None,
     ) -> None:
@@ -173,6 +180,7 @@ class HeadsetServer:
         self.frames = frames
         self.display_fps = display_fps
         self.overlap_playback = overlap_playback
+        self.gpu_frame_conversion = gpu_frame_conversion
         self._profile_control = getattr(session, "profile_control", False)
         self._last_publish_s: float | None = None
         self._jpeg: bytes | None = None
@@ -558,7 +566,7 @@ def create_app(manager: HeadsetServer) -> web.Application:
             manager.frames.clear()
             if manager.source is not None:
                 manager.source.reset_calibration()
-            manager.track = MjpegFrames()
+            manager.track = MjpegFrames(gpu_frame_conversion=manager.gpu_frame_conversion)
             await manager._reset_profile(connected=True)
             manager._ready.set()
             async for message in ws:
@@ -751,6 +759,10 @@ def main(argv: list[str] | None = None) -> None:
         help="Acquire measured action windows at this rate, independently of model --fps",
     )
     parser.add_argument(
+        "--gpu-frame-conversion", action=argparse.BooleanOptionalAction, default=False,
+        help="Convert floating-point RGB to uint8 on CUDA before host transfer",
+    )
+    parser.add_argument(
         "--overlap-playback",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -814,12 +826,14 @@ def main(argv: list[str] | None = None) -> None:
         headset=os.environ.get("COSMOS3_H_DREAMS_PROFILE_HEADSET"),
         headset_preset=headset_preset, input_fps=input_fps,
         publication_fps=network.display_fps, overlap_playback=network.overlap_playback,
+        gpu_frame_conversion=network.gpu_frame_conversion,
     )
     manager = HeadsetServer(
         session=session,
         frames=frames,
         display_fps=network.display_fps,
         overlap_playback=network.overlap_playback,
+        gpu_frame_conversion=network.gpu_frame_conversion,
         scenes=application.scenes,
         scene_labels=application.scene_labels,
     )

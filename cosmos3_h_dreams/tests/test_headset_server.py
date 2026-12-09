@@ -589,6 +589,7 @@ def test_headset_page_and_offer_boundary(monkeypatch, namespace_package) -> None
         assert not files("cosmos3_h_dreams").joinpath("web/headset.html").is_file()
 
     class FakeManager:
+        gpu_frame_conversion = False
         _ready = asyncio.Event()
         _profile = None
         runtime_ready = False
