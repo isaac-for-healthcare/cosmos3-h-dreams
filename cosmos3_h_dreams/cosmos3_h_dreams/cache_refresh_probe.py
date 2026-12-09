@@ -24,6 +24,8 @@ import numpy as np
 import torch
 
 from cosmos3_h_dreams.config import COSMOS3_H_DREAMS_PRESETS, Cosmos3HDreamsConfig
+from cosmos3_h_dreams._runtime._hand_kv_session import ATTENTION_VARIANTS
+from cosmos3_h_dreams._runtime._weight_overlay import mlp_precision
 from cosmos3_h_dreams.headset_server import MjpegFrames
 from cosmos3_h_dreams.session import Cosmos3HDreamsSession
 from flashdreams.demo import CanonicalInputWindow
@@ -34,12 +36,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--mode", choices=("eager", "compiled"), required=True)
+    parser.add_argument("--attention-variant", choices=ATTENTION_VARIANTS, default="default")
+    parser.add_argument("--reuse-cache-rope", action="store_true")
+    parser.add_argument("--fp8-mlp-layers", type=int, metavar="N")
+    parser.add_argument("--fp8-weights", type=Path)
+    parser.add_argument("--nvfp4-weights", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--frames", type=int, default=512)
     parser.add_argument("--reference-quality", type=Path,
                         help="Optional same-mode JSON containing frame_sha256.")
     args = parser.parse_args()
+    try:
+        mlp_precision(args.fp8_weights, args.nvfp4_weights, args.fp8_mlp_layers)
+    except ValueError as error:
+        parser.error(str(error))
     if args.frames < 320 or args.frames % 8:
         parser.error("--frames must be a multiple of eight and at least 320")
     if not torch.cuda.is_available():
@@ -57,6 +68,10 @@ def main() -> None:
         "checkpoint": args.checkpoint, "seed": args.seed,
         "initial_frame": Path("assets/example_data/scenes/example_frame.png"),
         "actions": args.output / "actions.npy",
+        "reuse_cache_rope": args.reuse_cache_rope,
+        "attention_variant": args.attention_variant,
+        "fp8_mlp_layers": args.fp8_mlp_layers,
+        "fp8_weights": args.fp8_weights, "nvfp4_weights": args.nvfp4_weights,
         "compile_cache_refresh": args.mode == "compiled", "profile": False,
     })
     session = Cosmos3HDreamsSession(config=config)

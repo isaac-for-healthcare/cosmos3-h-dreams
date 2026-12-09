@@ -262,6 +262,48 @@ Compiled presets already enable `--compile-denoise`, `--cuda-graph-denoise`, and
 actions, seed, decoder, and attention budget fixed. CPU checks cover cache logic;
 they do not establish GPU speedups or visual quality.
 
+Four-step model experiments can enable these options independently on the replay
+and headset commands. The runtime also accepts their underscore names in session
+YAML under `runtime`.
+
+| Option | Effect |
+|---|---|
+| `--reuse-cache-rope` | Compute the temporal positional factors once per FadeMem prepare or commit and share them across layers. |
+| `--fp8-weights data_local/checkpoints/fp8-v1` | Use rowwise E4M3 FP8 weights and activations in the generator MLPs. Requires CUDA with working rowwise FP8 GEMM. |
+| `--nvfp4-weights data_local/checkpoints/nvfp4-v1` | Use block-scaled E2M1 weights and activations in the generator MLPs. Requires SM120 and a PyTorch build with NVFP4 GEMM. |
+
+The `--attention-variant` setting applies independently to BF16, FP8 and NVFP4
+generator MLPs. It uses the existing query, key and value tensors for attention.
+The default is `default` (PyTorch SDPA dispatch).
+
+| Value | Where it applies |
+|---|---|
+| `cudnn` | Select cuDNN SDPA for denoising and FadeMem clean-cache refresh on CUDA. Requires cuDNN support for the selected workload. |
+| `refresh-split` | In saturated compiled FadeMem refresh, run one mask-free attention call per latent frame. Each frame sees all history and the current chunk through that frame. |
+| `refresh-split-gqa` | Use the same split with native grouped-query attention and grouped K/V heads during saturated refresh. |
+
+Pass `--compile-cache-refresh` for either split variant. Fill, seed and denoise
+keep their original attention path. To measure the split, also enable compiled
+refresh in the control and keep the checkpoint, overlay and denoising steps
+identical. The four-step `cache_refresh_probe` accepts the same option with
+`--mode compiled`.
+
+Use a single overlay for uniform precision, or pass both directories with
+`--fp8-mlp-layers N` to use FP8 for the first N generator MLPs and NVFP4 for
+the remaining layers. For example, append the following to the four-step replay
+or headset command for FP8 layers 0–11 and NVFP4 layers 12–35.
+
+```bash
+--fp8-mlp-layers 12 --fp8-weights data_local/checkpoints/fp8-v1 --nvfp4-weights data_local/checkpoints/nvfp4-v1
+```
+
+The session YAML key is `runtime.fp8_mlp_layers`. Counts 1–35 require both
+overlays. At 0 only the NVFP4 directory is used, and at 36 only the FP8
+directory is used. Pass the original BF16 file as `--checkpoint`. Startup
+preflights the selected kernels, verifies the source and each active overlay's
+shard checksums, and loads the other parameters from BF16. Omitting the layer
+count and both overlay paths selects BF16.
+
 ## Tests
 
 From an environment with the test dependencies installed and Node.js 14.18.0

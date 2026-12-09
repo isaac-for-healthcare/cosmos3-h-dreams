@@ -26,6 +26,7 @@ from flashdreams.demo import IFlashDreamsApplication
 from flashdreams.runtime import CanonicalInputSchema
 
 from cosmos3_h_dreams._runtime._compile_modes import COMPILE_DENOISE_MODES
+from cosmos3_h_dreams._runtime._hand_kv_session import ATTENTION_VARIANTS
 
 from .config import (
     COSMOS_H_DOMAIN_ID,
@@ -141,6 +142,16 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             default=False,
         )
         parser.add_argument(
+            "--reuse-cache-rope",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Experimental: reuse positional factors across FadeMem layers. Default off.",
+        )
+        parser.add_argument(
+            "--attention-variant", choices=ATTENTION_VARIANTS, default="default",
+            help="Select cuDNN SDPA or split attention during compiled FadeMem refresh.",
+        )
+        parser.add_argument(
             "--compile-cache-refresh",
             action=argparse.BooleanOptionalAction,
             default=False,
@@ -149,6 +160,26 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
         )
         parser.add_argument(
             "--compile-denoise", action=argparse.BooleanOptionalAction, default=False
+        )
+        parser.add_argument(
+            "--fp8-mlp-layers", type=int, default=None, metavar="N",
+            help="Use FP8 for the first N generator MLPs (0–36) and NVFP4 for the rest.",
+        )
+        parser.add_argument(
+            "--fp8-weights", type=Path, default=None,
+            help="Experimental generator-MLP FP8 overlay directory. Default off.",
+        )
+        parser.add_argument(
+            "--no-fp8-weights", dest="fp8_weights", action="store_const", const=None,
+            default=argparse.SUPPRESS, help="Disable the FP8 overlay, overriding session YAML.",
+        )
+        parser.add_argument(
+            "--nvfp4-weights", type=Path, default=None,
+            help="Experimental SM120 NVFP4 overlay directory. Default off.",
+        )
+        parser.add_argument(
+            "--no-nvfp4-weights", dest="nvfp4_weights", action="store_const", const=None,
+            default=argparse.SUPPRESS, help="Disable NVFP4, overriding session YAML.",
         )
         parser.add_argument(
             "--compile-denoise-mode",

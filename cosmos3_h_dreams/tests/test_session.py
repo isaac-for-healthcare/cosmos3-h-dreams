@@ -277,6 +277,11 @@ def test_session_forwards_optimization_flags(
             fademem_merge_selection="cosine",
             overlap_cache_update=True,
             compile_cache_refresh=cache_mode == "fademem",
+            attention_variant="refresh-split" if cache_mode == "fademem" else "default",
+            reuse_cache_rope=cache_mode == "fademem",
+            fp8_mlp_layers=12 if cache_mode == "fademem" else None,
+            nvfp4_weights=(tmp_path / "nvfp4") if cache_mode == "fademem" else None,
+            fp8_weights=(tmp_path / "fp8") if cache_mode == "fademem" else None,
             compile_denoise=True,
             compile_denoise_mode="default",
             cuda_graph_denoise=True,
@@ -305,6 +310,11 @@ def test_session_forwards_optimization_flags(
         "fademem_merge_selection",
         "overlap_cache_update",
         "compile_cache_refresh",
+        "attention_variant",
+        "reuse_cache_rope",
+        "fp8_mlp_layers",
+        "fp8_weights",
+        "nvfp4_weights",
         "compile_denoise",
         "compile_denoise_mode",
         "cuda_graph_denoise",
@@ -387,6 +397,8 @@ def test_cosmos_model_forwards_fademem_selection_to_rollout(monkeypatch):
     model.action_domain_id = 25
     model.fademem_merge_selection = "cosine"
     model.compile_cache_refresh = True
+    model.attention_variant = "refresh-split"
+    model.reuse_cache_rope = True
     scene = SimpleNamespace(text_ids=None, init_latent=object(), fps=10.0)
     monkeypatch.setattr(
         model_module, "HandKVSession", lambda _net, **kwargs: SimpleNamespace(**kwargs)
@@ -394,6 +406,8 @@ def test_cosmos_model_forwards_fademem_selection_to_rollout(monkeypatch):
     rollout = model._new_session(scene)
     assert rollout.fademem_merge_selection == "cosine"
     assert rollout.compile_cache_refresh
+    assert rollout.attention_variant == "refresh-split"
+    assert rollout.reuse_cache_rope
     assert "fademem_consolidation" not in vars(rollout)
     assert "fademem_position_mode" not in vars(rollout)
 

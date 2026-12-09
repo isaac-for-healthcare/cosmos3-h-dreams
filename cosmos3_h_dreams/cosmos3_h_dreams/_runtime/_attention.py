@@ -110,6 +110,24 @@ def mot_joint_attention(
     return _sdpa(q, k, v, attn_mask=mask[None, None], enable_gqa=enable_gqa)
 
 
+def temporal_split_attention(
+    q: Tensor, k: Tensor, v: Tensor, n_cached: int, block: int, *, enable_gqa: bool
+) -> Tensor:
+    """Each frame sees all history and current tokens through the end of that frame."""
+    count = q.shape[-2]
+    if block <= 0 or count % block:
+        raise ValueError("Temporal block size must be positive and divide the query length")
+    frames = []
+    for start in range(0, count, block):
+        end = start + block
+        visible = n_cached + end
+        frames.append(_sdpa(
+            q[..., start:end, :], k[..., :visible, :], v[..., :visible, :],
+            enable_gqa=enable_gqa,
+        ))
+    return torch.cat(frames, dim=-2)
+
+
 def cached_joint_attention(
     q: Tensor,
     k_all: Tensor,

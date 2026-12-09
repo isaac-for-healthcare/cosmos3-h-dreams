@@ -23,6 +23,7 @@ from pathlib import Path
 
 from cosmos3_h_dreams._runtime._compile_modes import COMPILE_DENOISE_MODES
 from cosmos3_h_dreams._runtime._hand_kv_session import validate_cache_options
+from cosmos3_h_dreams._runtime._weight_overlay import mlp_precision
 
 COSMOS_H_DOMAIN_ID = 32
 
@@ -66,6 +67,12 @@ WAN_WAN_CHUNK4_BLOCK_COMPILE: dict[str, object] = {
     "overlap_cache_update": True,
 }
 
+WAN_WAN_CHUNK4_FADEMEM_COMPILE: dict[str, object] = {
+    **WAN_WAN_CHUNK4_BLOCK_COMPILE,
+    "cache_mode": "fademem",
+    "fademem_merge_selection": "cosine",
+}
+
 WAN_TAEHV_CHUNK4_BLOCK_COMPILE: dict[str, object] = {
     **WAN_WAN_CHUNK4_BLOCK_COMPILE,
     "decoder": "taehv",
@@ -107,6 +114,7 @@ WAN_TAEHV_CHUNK2_2STEPS_FADEMEM_COMPILE: dict[str, object] = {
 COSMOS3_H_DREAMS_PRESETS: dict[str, dict[str, object]] = {
     "base": BASE,
     "wan-wan-chunk4-block-compile": WAN_WAN_CHUNK4_BLOCK_COMPILE,
+    "wan-wan-chunk4-fademem-compile": WAN_WAN_CHUNK4_FADEMEM_COMPILE,
     "wan-taehv-chunk4-block-compile": WAN_TAEHV_CHUNK4_BLOCK_COMPILE,
     "wan-wan-chunk3-block-compile": WAN_WAN_CHUNK3_BLOCK_COMPILE,
     "wan-taehv-chunk3-block-compile": WAN_TAEHV_CHUNK3_BLOCK_COMPILE,
@@ -208,6 +216,21 @@ class Cosmos3HDreamsConfig:
     overlap_cache_update: bool = False
     """Update fixed-buffer caches on a side CUDA stream."""
 
+    reuse_cache_rope: bool = False
+    """Experimental: reuse positional factors across FadeMem layers."""
+
+    fp8_mlp_layers: int | None = None
+    """Optional count of leading FP8 generator MLPs. Remaining layers use NVFP4."""
+
+    fp8_weights: Path | None = None
+    """Experimental generator-MLP FP8 overlay directory."""
+
+    nvfp4_weights: Path | None = None
+    """Experimental SM120 NVFP4 generator MLP overlay directory."""
+
+    attention_variant: str = "default"
+    """SDPA selection for denoising and refresh, or a saturated refresh specialization."""
+
     compile_cache_refresh: bool = False
     """Experimental: compile full FadeMem refresh layers; may change numerics."""
 
@@ -285,10 +308,17 @@ class Cosmos3HDreamsConfig:
             fademem_merge_selection=self.fademem_merge_selection,
             window_frames=self.window_frames,
             overlap_cache_update=self.overlap_cache_update,
+            reuse_cache_rope=self.reuse_cache_rope,
             compile_cache_refresh=self.compile_cache_refresh,
+            attention_variant=self.attention_variant,
             compile_denoise=self.compile_denoise,
             device=self.device,
         )
+        if self.fp8_weights is not None and not self.device.startswith("cuda"):
+            raise ValueError("fp8_weights requires a CUDA device")
+        if self.nvfp4_weights is not None and not self.device.startswith("cuda"):
+            raise ValueError("nvfp4_weights requires a CUDA device")
+        mlp_precision(self.fp8_weights, self.nvfp4_weights, self.fp8_mlp_layers)
         if self.compile_denoise_mode not in COMPILE_DENOISE_MODES:
             raise ValueError(
                 f"unknown compile denoise mode {self.compile_denoise_mode!r}"

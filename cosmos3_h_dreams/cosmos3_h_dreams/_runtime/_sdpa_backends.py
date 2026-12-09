@@ -119,6 +119,21 @@ def list_supported_sdpa_backends(torch: Any) -> list[str]:
     return supported
 
 
+def bind_compiled_sdpa_backend(function, backend: str):
+    """Record an explicit SDPA choice inside the FX graph and compiler cache key."""
+    if backend == "default":
+        return function
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    selected = _new_api_backend(SDPBackend, backend)
+
+    def with_backend(*args, **kwargs):
+        with sdpa_kernel(selected):
+            return function(*args, **kwargs)
+
+    return with_backend
+
+
 @contextmanager
 def sdpa_kernel_context(torch: Any, backend: str) -> Iterator[None]:
     """Constrain scaled-dot-product attention to one backend when possible."""

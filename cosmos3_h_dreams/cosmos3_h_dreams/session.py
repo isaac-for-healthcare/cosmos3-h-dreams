@@ -39,6 +39,7 @@ from flashdreams.infra.results import StepResult
 from flashdreams.runtime import StepRequirements
 from PIL import Image, ImageDraw, ImageFont
 
+from ._runtime._weight_overlay import mlp_precision
 from .config import Cosmos3HDreamsConfig
 from .inputs import prepare_scene
 from .model import Cosmos3HDreamsModel
@@ -93,6 +94,8 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
         if self._model is not None:
             return
         print(f"[cosmos3-h-dreams] {self.model_status}", flush=True)
+        if self.config.reuse_cache_rope:
+            print("[cosmos3-h-dreams] Experimental cache positional-factor reuse enabled.", flush=True)
         if self.config.compile_cache_refresh:
             print(
                 "[cosmos3-h-dreams] Experimental compiled cache refresh enabled; "
@@ -125,7 +128,12 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
             fademem_beta=self.config.fademem_beta,
             fademem_merge_selection=self.config.fademem_merge_selection,
             overlap_cache_update=self.config.overlap_cache_update,
+            reuse_cache_rope=self.config.reuse_cache_rope,
             compile_cache_refresh=self.config.compile_cache_refresh,
+            attention_variant=self.config.attention_variant,
+            fp8_mlp_layers=self.config.fp8_mlp_layers,
+            fp8_weights=self.config.fp8_weights,
+            nvfp4_weights=self.config.nvfp4_weights,
             compile_denoise=self.config.compile_denoise,
             compile_denoise_mode=self.config.compile_denoise_mode,
             cuda_graph_denoise=self.config.cuda_graph_denoise,
@@ -532,6 +540,7 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
         first = self._profile_steps[0]
         skip = warmup_chunks(self.config)
         steady = [record for record in self._profile_records if record["steady"]]
+        precision = mlp_precision(self.config.fp8_weights, self.config.nvfp4_weights, self.config.fp8_mlp_layers)
         print("\n=== Cosmos3-H-Dreams profile (model-side; excludes MP4 encoding) ===")
         print(
             f"steps: {len(self._profile_steps)} | actions: {self._rows_consumed} | "
@@ -540,7 +549,10 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
         print(
             f"cache: {self.config.cache_mode} | "
             f"overlap: {self.config.overlap_cache_update} | "
+            f"cache positional reuse: {self.config.reuse_cache_rope} | "
+            f"attention: {self.config.attention_variant} | "
             f"experimental cache compile: {self.config.compile_cache_refresh} | "
+            f"generator MLP precision: {precision} | "
             f"compile: {self.config.compile_denoise} "
             f"({self.config.compile_denoise_mode}) | "
             f"CUDA graph: {self.config.cuda_graph_denoise}"

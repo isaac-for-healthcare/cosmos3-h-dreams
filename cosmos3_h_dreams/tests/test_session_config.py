@@ -62,18 +62,59 @@ def test_yaml_paths_and_scene_defaults(tmp_path, monkeypatch):
     assert all(config.fps == 12 for config in application.scenes.values())
 
 
+@pytest.mark.parametrize("precision", ["fp8", "nvfp4"])
+def test_precision_overlay_yaml_and_cli_override(tmp_path, monkeypatch, precision):
+    path, data = _session_file(tmp_path)
+    monkeypatch.setattr(session_config_module, "REPO_ROOT", tmp_path)
+    key = precision + "_weights"
+    data["runtime"].update(device="cuda:0", **{key: "overlay"})
+    path.write_text(yaml.safe_dump(data))
+    for flags, expected in [([], tmp_path / "overlay"), ([f"--no-{precision}-weights"], None)]:
+        application = Cosmos3HDreamsApplication()
+        application.init(["--session-config", str(path), "--headset", *flags])
+        assert all(getattr(scene, key) == expected for scene in application.scenes.values())
+    other = "fp8" if precision == "nvfp4" else "nvfp4"
+    with pytest.raises(ValueError, match="Choose only one"):
+        application.init(["--session-config", str(path), "--headset", f"--{other}-weights", "other"])
+
+
+def test_fp8_mlp_layer_count_yaml_and_cli(tmp_path, monkeypatch):
+    path, data = _session_file(tmp_path)
+    monkeypatch.setattr(session_config_module, "REPO_ROOT", tmp_path)
+    data["runtime"].update(device="cuda:0", fp8_weights="fp8", nvfp4_weights="nvfp4", fp8_mlp_layers=12)
+    path.write_text(yaml.safe_dump(data))
+
+    app = Cosmos3HDreamsApplication()
+    for flags, count in [
+        ([], 12), (["--fp8-mlp-layers", "7"], 7),
+        (["--fp8-mlp-layers", "0", "--no-fp8-weights"], 0),
+        (["--fp8-mlp-layers", "36", "--no-nvfp4-weights"], 36),
+    ]:
+        app.init(["--session-config", str(path), "--headset", *flags])
+        assert all(scene.fp8_mlp_layers == count for scene in app.scenes.values())
+
+    for flag in ("--no-fp8-weights", "--no-nvfp4-weights"):
+        with pytest.raises(ValueError, match="count requires"):
+            app.init(["--session-config", str(path), "--headset", flag])
+    for invalid in ("-1", "37"):
+        with pytest.raises(ValueError, match="between 0 and 36"):
+            app.init(["--session-config", str(path), "--headset", "--fp8-mlp-layers", invalid])
+
+
 def test_experimental_cache_compile_yaml_and_cli_override(tmp_path, monkeypatch):
     path, data = _session_file(tmp_path)
     monkeypatch.setattr(session_config_module, "REPO_ROOT", tmp_path)
     data["runtime"].update(
         preset="wan-taehv-chunk2-2steps-fademem-compile",
-        device="cuda:0", compile_cache_refresh=True,
+        device="cuda:0", compile_cache_refresh=True, attention_variant="refresh-split",
     )
     path.write_text(yaml.safe_dump(data))
-    for flags, enabled in [([], True), (["--no-compile-cache-refresh"], False)]:
+    for flags, enabled in [([], True), (["--no-compile-cache-refresh", "--attention-variant", "default"], False)]:
         application = Cosmos3HDreamsApplication()
         application.init(["--session-config", str(path), "--headset", *flags])
         assert all(c.compile_cache_refresh is enabled for c in application.scenes.values())
+        assert all(c.attention_variant == ("refresh-split" if enabled else "default")
+                   for c in application.scenes.values())
 
 
 @pytest.mark.parametrize(

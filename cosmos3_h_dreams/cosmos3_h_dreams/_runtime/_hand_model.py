@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -39,6 +40,11 @@ from cosmos3_h_dreams._runtime._patchify import (
     unpatchify_latent,
 )
 from cosmos3_h_dreams._runtime._spec import SPEC
+from cosmos3_h_dreams._runtime._weight_overlay import (
+    install_overlays,
+    mlp_precision,
+    verify_overlay,
+)
 from cosmos3_h_dreams._runtime._taehv2super import (
     TAEHV2SuperChunkDecoder,
     make_taehv2super_chunk_decoder,
@@ -73,7 +79,11 @@ class HandModel:
         fademem_beta: FadeMem power-law age exponent in ``(0, 1]``.
         fademem_merge_selection: Adjacent-pair ranking, ``age`` or latent ``cosine``.
         overlap_cache_update: Write clean K/V back on a side CUDA stream.
+        reuse_cache_rope: Reuse positional factors across FadeMem layers.
         compile_cache_refresh: Experimental compiled saturated FadeMem refresh.
+        fp8_mlp_layers: Count of leading FP8 generator MLPs; the remainder use NVFP4.
+        fp8_weights: Experimental, separate generator-MLP FP8 overlay directory.
+        nvfp4_weights: Experimental, separate SM120 NVFP4 overlay directory.
         compile_denoise: ``torch.compile`` the velocity call.
         compile_denoise_mode: torch.compile mode for that call.
         fixed_shape_cache_fill: Use static masked history while the cache fills.
@@ -108,7 +118,12 @@ class HandModel:
         fademem_beta: float = 0.3,
         fademem_merge_selection: str = "age",
         overlap_cache_update: bool = False,
+        reuse_cache_rope: bool = False,
         compile_cache_refresh: bool = False,
+        attention_variant: str = "default",
+        fp8_mlp_layers: int | None = None,
+        fp8_weights: str | Path | None = None,
+        nvfp4_weights: str | Path | None = None,
         compile_denoise: bool = False,
         compile_denoise_mode: str = "max-autotune-no-cudagraphs",
         fixed_shape_cache_fill: bool = False,
@@ -139,7 +154,9 @@ class HandModel:
         self.fademem_beta = fademem_beta
         self.fademem_merge_selection = fademem_merge_selection
         self.overlap_cache_update = bool(overlap_cache_update)
+        self.reuse_cache_rope = bool(reuse_cache_rope)
         self.compile_cache_refresh = bool(compile_cache_refresh)
+        self.attention_variant = attention_variant
         self.compile_denoise = bool(compile_denoise)
         self.compile_denoise_mode = str(compile_denoise_mode)
         self.fixed_shape_cache_fill = bool(fixed_shape_cache_fill)
@@ -165,7 +182,9 @@ class HandModel:
             cache_refresh_mode=self.cache_refresh_mode,
             window_frames=self.window_frames,
             overlap_cache_update=self.overlap_cache_update,
+            reuse_cache_rope=self.reuse_cache_rope,
             compile_cache_refresh=self.compile_cache_refresh,
+            attention_variant=self.attention_variant,
             compile_denoise=self.compile_denoise,
             fixed_shape_cache_fill=self.fixed_shape_cache_fill,
             valid_length_cache_attention=self.valid_length_cache_attention,
@@ -182,14 +201,36 @@ class HandModel:
         self.height = _agibot.CONTENT_HEIGHT
         self.patch = SPEC.vfm.latent_patch_size
 
+        precision = mlp_precision(fp8_weights, nvfp4_weights, fp8_mlp_layers)
         source = ensure_checkpoint(
             resolve_checkpoint_source(checkpoint), credential_path=credential_path
         )
+        selected = []
+        if fp8_weights is not None and fp8_mlp_layers != 0:
+            from cosmos3_h_dreams._runtime import _fp8
+
+            selected.append((_fp8, Path(fp8_weights)))
+        if nvfp4_weights is not None and fp8_mlp_layers != SPEC.llm.num_layers:
+            from cosmos3_h_dreams._runtime import _nvfp4
+
+            selected.append((_nvfp4, Path(nvfp4_weights)))
+        overlays = []
+        source_sha256 = None
+        for backend, path in selected:
+            backend.preflight(device)
+            manifest = verify_overlay(
+                Path(source), path, backend.RECIPE, verified_source_sha256=source_sha256
+            )
+            source_sha256 = manifest["source_sha256"]
+            overlays.append((backend, path, manifest))
         self.net = load_exported_checkpoint(
             source,
             device=device,
             credential_path=resolve_credential_path(credential_path),
         ).eval()
+        self.quantization_info = install_overlays(self.net, overlays, fp8_mlp_layers) if overlays else None
+        if overlays:
+            print(f"[cosmos3-h-dreams] Experimental {precision} enabled: {self.quantization_info}", flush=True)
         if not getattr(self.net.config, "action_gen", False):
             raise SystemExit(
                 "checkpoint has no action pathway; the hand demo needs the AgiBot "
@@ -267,7 +308,9 @@ class HandModel:
             fademem_merge_selection=self.fademem_merge_selection,
             cache_refresh_mode=self.cache_refresh_mode,
             overlap_cache_update=self.overlap_cache_update,
+            reuse_cache_rope=self.reuse_cache_rope,
             compile_cache_refresh=self.compile_cache_refresh,
+            attention_variant=self.attention_variant,
             compile_denoise=self.compile_denoise,
             compile_denoise_mode=self.compile_denoise_mode,
             fixed_shape_cache_fill=self.fixed_shape_cache_fill,

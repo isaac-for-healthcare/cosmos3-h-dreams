@@ -6,6 +6,9 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
+
+from cosmos3_h_dreams._runtime._attention import reference_masked_attention, temporal_split_attention
 
 from cosmos3_h_dreams.config import Cosmos3HDreamsConfig, COSMOS3_H_DREAMS_PRESETS
 from cosmos3_h_dreams._runtime._hand_kv_session import HandKVSession, validate_cache_options
@@ -21,9 +24,13 @@ def test_cache_compile_is_off_in_every_preset(tmp_path):
             **preset, "checkpoint": "unused", "initial_frame": frame,
         })
         assert not config.compile_cache_refresh
+        assert config.attention_variant == "default"
 
 
 @pytest.mark.parametrize("overrides, message", [
+    ({"attention_variant": "typo"}, "attention_variant must be one of"),
+    ({"attention_variant": "refresh-split", "compile_cache_refresh": False}, "requires compile_cache_refresh"),
+    ({"attention_variant": "cudnn", "device": "cpu"}, "cuDNN attention requires"),
     ({"cache_mode": "block"}, "requires cache_mode='fademem'"),
     ({"compile_denoise": False}, "requires compile_denoise=True"),
     ({"device": "cpu"}, "requires a CUDA device"),
@@ -35,8 +42,10 @@ def test_unsupported_cache_compile_fails_early(overrides, message):
         validate_cache_options(**{**options, **overrides})
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_refresh_compiles_only_full_memory_and_returns_to_eager_after_reset(enabled):
+@pytest.mark.parametrize(("enabled", "variant"), [
+    (False, "default"), (True, "default"), (True, "refresh-split"), (True, "refresh-split-gqa"),
+])
+def test_refresh_compiles_only_full_memory_and_returns_to_eager_after_reset(enabled, variant):
     calls = []
 
     class Layer:
@@ -65,6 +74,8 @@ def test_refresh_compiles_only_full_memory_and_returns_to_eager_after_reset(enab
     )
     rollout.net = SimpleNamespace(_mrope=lambda _: ("cos", "sin"))
     rollout.chunk_size = 2
+    rollout.attention_variant = variant
+    rollout._per_frame_tokens = 7
     rollout._positions = lambda *args: args
     rollout._clean_tokens = lambda *_: "input"
     rollout._causal_within = lambda _: "mask"
@@ -85,4 +96,46 @@ def test_refresh_compiles_only_full_memory_and_returns_to_eager_after_reset(enab
         "wait", "eager", "commit",
     ]
     compute_calls = [c for c in calls if c[0] in {"eager", "compiled"}]
-    assert all(c[1:] == compute_calls[0][1:] for c in compute_calls)
+    for source, _layer, args, kwargs in compute_calls:
+        split = source == "compiled" and variant != "default"
+        assert args[-1] == (None if split else "mask")
+        assert kwargs["causal_block_tokens"] == (7 if split else None)
+        assert kwargs["native_gqa_attention"] == (split and variant == "refresh-split-gqa")
+    assert compute_calls[0][1:] == compute_calls[-1][1:]
+
+
+@pytest.mark.parametrize(("frames", "block", "history"), [(1, 5, 0), (2, 394, 43), (4, 7, 17)])
+@pytest.mark.parametrize("gqa", [False, True])
+def test_temporal_split_matches_frame_causal_attention(frames, block, history, gqa):
+    rng = torch.Generator().manual_seed(11)
+    tokens = frames * block
+    q = torch.randn(1, 4, tokens, 8, generator=rng)
+    k, v = torch.randn(2, 1, 2, history + tokens, 8, generator=rng)
+    expanded_k = k.repeat_interleave(2, dim=1)
+    expanded_v = v.repeat_interleave(2, dim=1)
+    rollout = object.__new__(HandKVSession)
+    rollout.device, rollout._per_frame_tokens = "cpu", block
+    mask = torch.cat([torch.ones(tokens, history, dtype=torch.bool), rollout._causal_within(frames)], dim=1)
+    expected = reference_masked_attention(q, expanded_k, expanded_v, mask)
+    actual = temporal_split_attention(
+        q, k if gqa else expanded_k, v if gqa else expanded_v, history, block, enable_gqa=gqa
+    )
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+
+
+def test_compiled_sdpa_backend_is_bound_inside_graph():
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from torch.nn.functional import scaled_dot_product_attention
+
+    from cosmos3_h_dreams._runtime._sdpa_backends import bind_compiled_sdpa_backend
+
+    rng = torch.Generator().manual_seed(11)
+    q, k, v = torch.randn(3, 1, 4, 23, 16, generator=rng)
+    with sdpa_kernel(SDPBackend.MATH):
+        expected = scaled_dot_product_attention(q, k, v)
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        compiled = torch.compile(
+            bind_compiled_sdpa_backend(scaled_dot_product_attention, "math"),
+            backend="aot_eager", fullgraph=True,
+        )
+        assert torch.equal(compiled(q, k, v), expected)

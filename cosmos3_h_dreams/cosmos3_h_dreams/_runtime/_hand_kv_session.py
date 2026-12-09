@@ -63,6 +63,7 @@ from cosmos3_h_dreams._runtime._rope import (
 )
 from cosmos3_h_dreams._runtime._sampler import fixed_step_denoise
 from cosmos3_h_dreams._runtime._sdpa_backends import (
+    bind_compiled_sdpa_backend,
     normalize_sdpa_backend,
     sdpa_kernel_context,
 )
@@ -99,6 +100,8 @@ CACHE_MODES = ("cat", "block", "fademem")
 """``cat`` reallocates a growing cache and slices it; ``block`` writes into a
 fixed ring buffer; ``fademem`` consolidates clean frame entries within a budget."""
 
+ATTENTION_VARIANTS = ("default", "cudnn", "refresh-split", "refresh-split-gqa")
+
 CACHE_REFRESH_MODES = ("chunk", "framewise")
 """How finalized clean frames are written back over the noisy chunk: in one
 masked forward, or one frame at a time against only the history already valid."""
@@ -113,7 +116,9 @@ def validate_cache_options(
     fademem_merge_selection: str = "age",
     window_frames: int = DEFAULT_WINDOW_FRAMES,
     overlap_cache_update: bool = False,
+    reuse_cache_rope: bool = False,
     compile_cache_refresh: bool = False,
+    attention_variant: str = "default",
     compile_denoise: bool = False,
     fixed_shape_cache_fill: bool = False,
     valid_length_cache_attention: bool = False,
@@ -178,6 +183,16 @@ def validate_cache_options(
             "valid_length_cache_attention requires PyTorch varlen FlashAttention"
         )
     device_type = torch.device(device).type
+    if attention_variant not in ATTENTION_VARIANTS:
+        raise ValueError(f"attention_variant must be one of {ATTENTION_VARIANTS}")
+    if attention_variant == "cudnn" and device_type != "cuda":
+        raise ValueError("cuDNN attention requires a CUDA device")
+    if attention_variant.startswith("refresh-split") and not compile_cache_refresh:
+        raise ValueError("split refresh attention requires compile_cache_refresh=True")
+    if attention_variant == "refresh-split-gqa" and not sdpa_supports_native_gqa():
+        raise ValueError("refresh-split-gqa requires PyTorch SDPA with native GQA support")
+    if reuse_cache_rope and cache_mode != "fademem":
+        raise ValueError("reuse_cache_rope requires cache_mode='fademem'")
     if compile_cache_refresh:
         if cache_mode != "fademem":
             raise ValueError("compile_cache_refresh requires cache_mode='fademem'")
@@ -229,6 +244,7 @@ class HandKVSession:
         overlap_cache_update: Write the clean K/V back on a side CUDA stream so
             the frames can be decoded while the cache catches up. Requires
             ``cache_mode="block"`` or ``"fademem"``; a no-op off CUDA.
+        reuse_cache_rope: Reuse positional factors across FadeMem layers.
         compile_cache_refresh: Experimental, default-off compilation of stateless
             refresh layers once FadeMem is full. Cache fill and mutation stay
             eager. Requires CUDA and ``compile_denoise`` for hidden warmup.
@@ -283,7 +299,9 @@ class HandKVSession:
         fademem_beta: float = 0.3,
         fademem_merge_selection: str = "age",
         overlap_cache_update: bool = False,
+        reuse_cache_rope: bool = False,
         compile_cache_refresh: bool = False,
+        attention_variant: str = "default",
         compile_denoise: bool = False,
         compile_denoise_mode: str = "max-autotune-no-cudagraphs",
         fixed_shape_cache_fill: bool = False,
@@ -345,13 +363,15 @@ class HandKVSession:
         self.native_gqa_attention = bool(
             native_gqa_attention and sdpa_supports_native_gqa()
         )
-        self.sdpa_backend = normalize_sdpa_backend(sdpa_backend)
+        self.sdpa_backend = "cudnn" if attention_variant == "cudnn" else normalize_sdpa_backend(sdpa_backend)
         self.last_timing: dict[str, float] = {}
 
         self.cache_mode = str(cache_mode)
         self.cache_refresh_mode = str(cache_refresh_mode)
         self.overlap_cache_update = bool(overlap_cache_update)
+        self.reuse_cache_rope = bool(reuse_cache_rope)
         self.compile_cache_refresh = bool(compile_cache_refresh)
+        self.attention_variant = attention_variant
         self.compile_denoise = bool(compile_denoise)
         self.fixed_shape_cache_fill = bool(fixed_shape_cache_fill)
         self.valid_length_cache_attention = bool(valid_length_cache_attention)
@@ -364,7 +384,9 @@ class HandKVSession:
             fademem_merge_selection=fademem_merge_selection,
             window_frames=max(0, int(window_frames)),
             overlap_cache_update=self.overlap_cache_update,
+            reuse_cache_rope=self.reuse_cache_rope,
             compile_cache_refresh=self.compile_cache_refresh,
+            attention_variant=self.attention_variant,
             compile_denoise=self.compile_denoise,
             fixed_shape_cache_fill=self.fixed_shape_cache_fill,
             valid_length_cache_attention=self.valid_length_cache_attention,
@@ -389,7 +411,7 @@ class HandKVSession:
             # Compile only stateless tensor work. Default mode does not own CUDA
             # graphs; cache mutation and side-stream ordering remain eager.
             self._compiled_refresh_layer = torch.compile(
-                _MoTLayer.gen_compute_with_kv,
+                bind_compiled_sdpa_backend(_MoTLayer.gen_compute_with_kv, self.sdpa_backend),
                 fullgraph=True,
                 dynamic=False,
                 mode="default",
@@ -521,6 +543,7 @@ class HandKVSession:
                 chunk_frames=self.chunk_size,
                 positions=self._positions,
                 spec=self.spec,
+                reuse_cache_rope=self.reuse_cache_rope,
             )
             self.cache = None
         self._abs_frame = 1
@@ -696,7 +719,7 @@ class HandKVSession:
         if not self.compile_denoise:
             return denoise_step
         return torch.compile(
-            denoise_step,
+            bind_compiled_sdpa_backend(denoise_step, self.sdpa_backend),
             # Dynamic history benefits from one reusable symbolic graph. Keep
             # it on Inductor's default mode: max-autotune is reserved for the
             # static steady-state graph, where shapes and pointers are stable.
@@ -898,12 +921,15 @@ class HandKVSession:
             cos, sin = self.net._mrope(positions)
             h = self._clean_tokens(n_frames, clean_vision, action)
             committed = []
-            within = self._causal_within(n_frames)
             compiled_layer = (
                 self._compiled_refresh_layer
                 if self.fademem.memory.count == self.fademem.memory.capacity
                 else None
             )
+            split = compiled_layer is not None and self.attention_variant.startswith("refresh-split")
+            block = self._per_frame_tokens if split else None
+            within = None if split else self._causal_within(n_frames)
+            native_gqa = self.native_gqa_attention or (split and self.attention_variant == "refresh-split-gqa")
             with sdpa_kernel_context(torch, self.sdpa_backend):
                 for layer, (text_k, text_v), (hist_k, hist_v) in zip(
                     self._layer_list(),
@@ -926,7 +952,8 @@ class HandKVSession:
                         hist_k,
                         hist_v,
                         within,
-                        native_gqa_attention=self.native_gqa_attention,
+                        causal_block_tokens=block,
+                        native_gqa_attention=native_gqa,
                     )
                     committed.append((key, value))
             self.fademem.commit(
