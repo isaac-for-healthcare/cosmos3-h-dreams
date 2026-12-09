@@ -129,6 +129,7 @@ def test_mjpeg_stream_does_not_load_webrtc_or_gpl_codecs() -> None:
     "headset_config, flags, input_fps, display_fps, overlap, model_fps",
     [
         ("headset-base", [], 30, 20, True, 10),
+        ("headset-30fps-lead265", [], 30, 30, True, 10),
         (
             "headset-base",
             [
@@ -195,6 +196,10 @@ def test_headset_preset_and_explicit_overrides(
     server_module.main()
 
     (manager,) = managers
+    if headset_config == "headset-30fps-lead265":
+        assert manager.generation_lead_ms == 265
+        assert manager.deadline_pacing and manager.gpu_frame_conversion
+        assert manager.session.profile_launch["dedicated_inference_thread"]
     config = manager.session.config
     assert config.checkpoint == "/checkpoint"
     assert config.initial_frame == frame

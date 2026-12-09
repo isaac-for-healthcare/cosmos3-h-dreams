@@ -61,6 +61,15 @@ HEADSET_PRESETS = {
         "headset_input_fps": 30.0,
         "display_fps": 20,
     },
+    "headset-30fps-lead265": {
+        "headset_input_fps": 30.0,
+        "display_fps": 30,
+        "gpu_frame_conversion": True,
+        "dedicated_inference_thread": True,
+        "deadline_pacing": True,
+        "overlap_playback": True,
+        "generation_lead_ms": 265,
+    },
 }
 
 

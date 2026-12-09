@@ -83,6 +83,10 @@ that headset preset, the server defaults to MJPEG at 30 display fps and acquisit
 at the model rate. Changing display FPS only changes playback pacing; changing
 model FPS changes temporal conditioning.
 
+Use `--headset-config headset-30fps-lead265` for 30 Hz controller acquisition,
+30 FPS MJPEG playback, and a 265 ms generation lead. This preset enables GPU
+frame conversion, a dedicated inference thread, and overlapping deadline-paced playback.
+
 We recommend using the 4-step checkpoint (`c3-h-d_4-step_model_bf16.safetensors`) with the `wan-taehv-chunk2-fademem-compile` preset, and the 2-step checkpoint (`c3-h-d_2-step_model_bf16.safetensors`) with the `wan-taehv-chunk2-2steps-fademem-compile` preset. Mixing them may result in suboptimal visual quality.
 
 ## Offline replay
