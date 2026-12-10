@@ -410,10 +410,15 @@ class HandKVSession:
         )
         self._pending_cache: list[tuple[torch.cuda.Event, tuple[Tensor, Tensor]]] = []
 
+        self._compiled_final_kv = None
         self._compiled_refresh_layer = None
         if self.compile_cache_refresh:
             from cosmos3_h_dreams._runtime._network import _MoTLayer
 
+            if self.group_fademem_cache:
+                self._compiled_final_kv = torch.compile(
+                    _MoTLayer.gen_cache_kv, fullgraph=True, dynamic=False, mode="default"
+                )
             # Compile only stateless tensor work. Default mode does not own CUDA
             # graphs; cache mutation and side-stream ordering remain eager.
             self._compiled_refresh_layer = torch.compile(
@@ -937,13 +942,21 @@ class HandKVSession:
             block = self._per_frame_tokens if split else None
             within = None if split else self._causal_within(n_frames)
             native_gqa = self.native_gqa_attention or (split and self.attention_variant == "refresh-split-gqa")
+            layers = self._layer_list()
             with sdpa_kernel_context(torch, self.sdpa_backend):
                 for layer, (text_k, text_v), (hist_k, hist_v) in zip(
-                    self._layer_list(),
+                    layers,
                     self.fademem.text,
                     self.fademem.history(),
                     strict=True,
                 ):
+                    if (
+                        layer is layers[-1]
+                        and compiled_layer is not None
+                        and self._compiled_final_kv is not None
+                    ):
+                        committed.append(self._compiled_final_kv(layer, h, cos, sin))
+                        continue
                     compute = (
                         compiled_layer
                         if compiled_layer is not None

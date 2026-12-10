@@ -536,6 +536,16 @@ class _MoTLayer(nn.Module):
         h = h + self.gen.mlp(self.gen.post_attention_layernorm(h))
         return h
 
+    def gen_cache_kv(self, h: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor]:
+        """Build final-layer clean cache entries without computing unused hidden states."""
+        attn = self.gen.self_attn
+        hn = self.gen.input_layernorm(h)
+        shape = (*h.shape[:2], attn.num_kv_heads, attn.head_dim)
+        key = attn.k_norm(attn.k_proj(hn).view(shape)).transpose(1, 2)
+        value = attn.v_proj(hn).view(shape).transpose(1, 2)
+        rotated = (key * cos.unsqueeze(1)) + (_rotate_half(key) * sin.unsqueeze(1))
+        return rotated.detach(), value.detach()
+
     def gen_compute_with_kv(
         self,
         h: Tensor,

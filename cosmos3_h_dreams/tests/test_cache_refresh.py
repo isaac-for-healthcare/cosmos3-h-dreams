@@ -80,6 +80,7 @@ def test_refresh_compiles_only_full_memory_and_returns_to_eager_after_reset(enab
     rollout._clean_tokens = lambda *_: "input"
     rollout._causal_within = lambda _: "mask"
     rollout._layer_list = lambda: [layer]
+    rollout._compiled_final_kv = None
     rollout._compiled_refresh_layer = compiled if enabled else None
     rollout.sdpa_backend = "default"
     rollout.native_gqa_attention = False
@@ -102,6 +103,29 @@ def test_refresh_compiles_only_full_memory_and_returns_to_eager_after_reset(enab
         assert kwargs["causal_block_tokens"] == (7 if split else None)
         assert kwargs["native_gqa_attention"] == (split and variant == "refresh-split-gqa")
     assert compute_calls[0][1:] == compute_calls[-1][1:]
+
+
+def test_final_cache_projection_matches_generator_layer():
+    from cosmos3_h_dreams._runtime._network import _MoTLayer
+
+    torch.manual_seed(13)
+    linear = lambda n: torch.nn.Linear(16, n, bias=False)
+    attn = SimpleNamespace(
+        q_proj=linear(16), k_proj=linear(8), v_proj=linear(8), o_proj=linear(16),
+        q_norm=torch.nn.LayerNorm(4), k_norm=torch.nn.LayerNorm(4),
+        num_heads=4, num_kv_heads=2, num_kv_groups=2, head_dim=4,
+    )
+    layer = SimpleNamespace(gen=SimpleNamespace(
+        self_attn=attn, input_layernorm=torch.nn.LayerNorm(16),
+        mlp=linear(16), post_attention_layernorm=torch.nn.LayerNorm(16),
+    ))
+    h = torch.randn(1, 12, 16)
+    cos, sin = torch.randn(2, 1, 12, 4)
+    _, key, value = _MoTLayer.gen_compute_with_kv(
+        layer, h, cos, sin, None, None, None, None, None,
+    )
+    actual = _MoTLayer.gen_cache_kv(layer, h, cos, sin)
+    assert torch.equal(actual[0], key) and torch.equal(actual[1], value)
 
 
 @pytest.mark.parametrize(("frames", "block", "history"), [(1, 5, 0), (2, 394, 43), (4, 7, 17)])
