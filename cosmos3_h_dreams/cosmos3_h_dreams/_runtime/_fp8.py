@@ -55,19 +55,22 @@ class FP8SwiGLU(nn.Module):
 
     def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
         super().__init__()
-        for name in PROJECTIONS:
-            self.add_module(
-                name,
-                _LoadedFP8Linear(tensors[name + ".weight"], tensors[name + ".scale"]),
-            )
+        # Rowwise scales belong to output channels, so concatenating rows
+        # preserves the existing weight quantization for both projections.
+        self.gate_up = _LoadedFP8Linear(
+            torch.cat((tensors["gate_proj.weight"], tensors["up_proj.weight"])),
+            torch.cat((tensors["gate_proj.scale"], tensors["up_proj.scale"])),
+        )
+        self.down_proj = _LoadedFP8Linear(
+            tensors["down_proj.weight"], tensors["down_proj.scale"]
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.numel() == 0:
             return x.clone()
         with torch.cuda.device(x.device if x.is_cuda else -1):
             quantized, scale = quantize(x, FP8, Granularity.SLICE, axis=-1)
-            gate = self.gate_proj(quantized, scale, out_dtype=x.dtype)
-            up = self.up_proj(quantized, scale, out_dtype=x.dtype)
+            gate, up = self.gate_up(quantized, scale, out_dtype=x.dtype).chunk(2, dim=-1)
             # Make rounding explicit: Inductor otherwise removes the intermediate
             # BF16 SiLU rounding, moving values across the downstream FP8 bins.
             # Round once after the FP32 product in both modes.

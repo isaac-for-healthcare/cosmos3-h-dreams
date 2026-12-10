@@ -117,7 +117,7 @@ def test_fp8_prefix_uses_matching_shards_and_installs_atomically(tmp_path, count
         new = layer.gen.mlp
         if i < count:
             assert isinstance(new, _fp8.FP8SwiGLU)
-            assert new.gate_proj.weight_scale.flatten()[0].item() == i+1
+            assert new.gate_up.weight_scale.flatten()[0].item() == i+1
         else:
             assert isinstance(new, _nvfp4.NVFP4SwiGLU)
             assert new.gate_proj.global_scale.item() == i+1
