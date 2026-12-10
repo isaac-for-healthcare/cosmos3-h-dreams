@@ -128,6 +128,7 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
             fademem_beta=self.config.fademem_beta,
             fademem_merge_selection=self.config.fademem_merge_selection,
             overlap_cache_update=self.config.overlap_cache_update,
+            group_fademem_cache=self.config.group_fademem_cache,
             reuse_cache_rope=self.config.reuse_cache_rope,
             compile_cache_refresh=self.config.compile_cache_refresh,
             attention_variant=self.config.attention_variant,

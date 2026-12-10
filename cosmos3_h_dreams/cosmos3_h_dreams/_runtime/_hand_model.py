@@ -12,6 +12,8 @@ layer stays concurrent and only touches this through :class:`HandModel`.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import math
 import threading
 import time
@@ -119,6 +121,7 @@ class HandModel:
         fademem_beta: float = 0.3,
         fademem_merge_selection: str = "age",
         overlap_cache_update: bool = False,
+        group_fademem_cache: bool = False,
         reuse_cache_rope: bool = False,
         compile_cache_refresh: bool = False,
         attention_variant: str = "default",
@@ -156,6 +159,7 @@ class HandModel:
         self.fademem_beta = fademem_beta
         self.fademem_merge_selection = fademem_merge_selection
         self.overlap_cache_update = bool(overlap_cache_update)
+        self.group_fademem_cache = bool(group_fademem_cache)
         self.reuse_cache_rope = bool(reuse_cache_rope)
         self.compile_cache_refresh = bool(compile_cache_refresh)
         self.attention_variant = attention_variant
@@ -184,6 +188,7 @@ class HandModel:
             cache_refresh_mode=self.cache_refresh_mode,
             window_frames=self.window_frames,
             overlap_cache_update=self.overlap_cache_update,
+            group_fademem_cache=self.group_fademem_cache,
             reuse_cache_rope=self.reuse_cache_rope,
             compile_cache_refresh=self.compile_cache_refresh,
             attention_variant=self.attention_variant,
@@ -216,20 +221,28 @@ class HandModel:
             from cosmos3_h_dreams._runtime import _nvfp4
 
             selected.append((_nvfp4, Path(nvfp4_weights)))
-        overlays = []
-        source_sha256 = None
-        for backend, path in selected:
+        for backend, _ in selected:
             backend.preflight(device)
-            manifest = verify_overlay(
-                Path(source), path, backend.RECIPE, verified_source_sha256=source_sha256
-            )
-            source_sha256 = manifest["source_sha256"]
-            overlays.append((backend, path, manifest))
-        self.net = load_exported_checkpoint(
-            source,
-            device=device,
-            credential_path=resolve_credential_path(credential_path),
-        ).eval()
+
+        def verify_selected():
+            overlays = []
+            source_sha256 = None
+            for backend, path in selected:
+                manifest = verify_overlay(
+                    Path(source), path, backend.RECIPE, verified_source_sha256=source_sha256
+                )
+                source_sha256 = manifest["source_sha256"]
+                overlays.append((backend, path, manifest))
+            return overlays
+
+        # Only CPU verification runs in the worker. Load on the calling CUDA
+        # thread and join before applying any overlay or publishing the model.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            verification = worker.submit(verify_selected) if selected else None
+            self.net = load_exported_checkpoint(
+                source, device=device, credential_path=resolve_credential_path(credential_path)
+            ).eval()
+            overlays = verification.result() if verification is not None else []
         if fp8_attention_qo:
             from cosmos3_h_dreams._runtime import _fp8
 
@@ -316,6 +329,7 @@ class HandModel:
             fademem_merge_selection=self.fademem_merge_selection,
             cache_refresh_mode=self.cache_refresh_mode,
             overlap_cache_update=self.overlap_cache_update,
+            group_fademem_cache=self.group_fademem_cache,
             reuse_cache_rope=self.reuse_cache_rope,
             compile_cache_refresh=self.compile_cache_refresh,
             attention_variant=self.attention_variant,

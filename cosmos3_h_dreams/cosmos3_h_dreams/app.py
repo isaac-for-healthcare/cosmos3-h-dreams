@@ -142,6 +142,10 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             default=False,
         )
         parser.add_argument(
+            "--group-fademem-cache", action=argparse.BooleanOptionalAction, default=False,
+            help="Batch FadeMem copy and merge operations over groups of six generator layers.",
+        )
+        parser.add_argument(
             "--reuse-cache-rope",
             action=argparse.BooleanOptionalAction,
             default=False,

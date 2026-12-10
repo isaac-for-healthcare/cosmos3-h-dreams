@@ -24,7 +24,8 @@ def test_positional_reuse_requires_fademem(mode):
 
 @pytest.mark.parametrize("selection", ["age", "cosine"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_reuse_matches_fill_merge_and_reset(monkeypatch, selection, dtype):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_reuse_matches_fill_merge_and_reset(monkeypatch, selection, dtype, grouped):
     generator = torch.Generator().manual_seed(7)
 
     def random(*shape):
@@ -34,7 +35,7 @@ def test_reuse_matches_fill_merge_and_reset(monkeypatch, selection, dtype):
         index = torch.arange(frames * 3, dtype=torch.float32)
         return torch.stack((start + index / 3, index % 3, index % 2))
 
-    source = [{"k": random(1, 2, 5, 16), "v": random(1, 2, 5, 16)} for _ in range(3)]
+    source = [{"k": random(1, 2, 5, 16), "v": random(1, 2, 5, 16)} for _ in range(7)]
     spec = SimpleNamespace(
         llm=SimpleNamespace(
             head_dim=16,
@@ -55,6 +56,7 @@ def test_reuse_matches_fill_merge_and_reset(monkeypatch, selection, dtype):
             positions=positions,
             spec=spec,
             reuse_cache_rope=enabled,
+            group_fademem_cache=grouped,
         )
         for enabled in (False, True)
     ]
@@ -70,7 +72,7 @@ def test_reuse_matches_fill_merge_and_reset(monkeypatch, selection, dtype):
         if step == 6:
             for cache in caches:
                 cache.reset()
-        incoming = [(random(1, 2, 6, 16), random(1, 2, 6, 16)) for _ in range(3)]
+        incoming = [(random(1, 2, 6, 16), random(1, 2, 6, 16)) for _ in range(7)]
         descriptors = random(2, 7).float() if selection == "cosine" else None
         views = []
         for enabled, cache in zip((False, True), caches, strict=True):
@@ -79,7 +81,7 @@ def test_reuse_matches_fill_merge_and_reset(monkeypatch, selection, dtype):
             current, history = cache.prepare(start, 2, fixed_shape=True)
             views.append((current, [(k.clone(), v.clone()) for k, v in history]))
             cache.commit(start, current, incoming, descriptors=descriptors)
-            assert len(calls) - before == (2 if enabled else 6)
+            assert len(calls) - before == (2 if enabled else (4 if grouped else 14))
         assert torch.equal(views[0][0], views[1][0])
         for left, right in zip(views[0][1], views[1][1], strict=True):
             assert all(torch.equal(a, b) for a, b in zip(left, right, strict=True))

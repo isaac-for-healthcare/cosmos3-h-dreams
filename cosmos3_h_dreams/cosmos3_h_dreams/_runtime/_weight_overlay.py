@@ -3,6 +3,8 @@
 
 """Verify sharded generator MLP overlays against their original BF16 checkpoint."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import hashlib
 import json
 from pathlib import Path
@@ -39,8 +41,12 @@ def verify_overlay(
     for index, shard in enumerate(shards):
         if shard["file"] != f"layer-{index:03d}.safetensors":
             raise ValueError("Invalid weight overlay shard filename")
-        if _sha256(overlay / shard["file"]) != shard["sha256"]:
-            raise ValueError(f"Weight overlay shard checksum mismatch: {shard['file']}")
+    # Hash independent files concurrently while retaining each digest check.
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        hashes = workers.map(_sha256, (overlay / s["file"] for s in shards))
+        for shard, digest in zip(shards, hashes, strict=True):
+            if digest != shard["sha256"]:
+                raise ValueError(f"Weight overlay shard checksum mismatch: {shard['file']}")
     return manifest
 
 
