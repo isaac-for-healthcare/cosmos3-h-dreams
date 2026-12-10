@@ -219,6 +219,7 @@ class Cosmos3HDreamsConfig:
     reuse_cache_rope: bool = False
     """Experimental: reuse positional factors across FadeMem layers."""
 
+    fp8_attention_qo: bool = False
     fp8_mlp_layers: int | None = None
     """Optional count of leading FP8 generator MLPs. Remaining layers use NVFP4."""
 

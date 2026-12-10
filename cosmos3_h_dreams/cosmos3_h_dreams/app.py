@@ -162,6 +162,10 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             "--compile-denoise", action=argparse.BooleanOptionalAction, default=False
         )
         parser.add_argument(
+            "--fp8-attention-qo", action=argparse.BooleanOptionalAction, default=False,
+            help="Use rowwise FP8 for generator attention query and output projections.",
+        )
+        parser.add_argument(
             "--fp8-mlp-layers", type=int, default=None, metavar="N",
             help="Use FP8 for the first N generator MLPs (0–36) and NVFP4 for the rest.",
         )

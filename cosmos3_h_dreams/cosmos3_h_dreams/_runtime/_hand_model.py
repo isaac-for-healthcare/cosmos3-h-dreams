@@ -81,6 +81,7 @@ class HandModel:
         overlap_cache_update: Write clean K/V back on a side CUDA stream.
         reuse_cache_rope: Reuse positional factors across FadeMem layers.
         compile_cache_refresh: Experimental compiled saturated FadeMem refresh.
+        fp8_attention_qo: Quantize generator attention query and output projections.
         fp8_mlp_layers: Count of leading FP8 generator MLPs; the remainder use NVFP4.
         fp8_weights: Experimental, separate generator-MLP FP8 overlay directory.
         nvfp4_weights: Experimental, separate SM120 NVFP4 overlay directory.
@@ -122,6 +123,7 @@ class HandModel:
         compile_cache_refresh: bool = False,
         attention_variant: str = "default",
         fp8_mlp_layers: int | None = None,
+        fp8_attention_qo: bool = False,
         fp8_weights: str | Path | None = None,
         nvfp4_weights: str | Path | None = None,
         compile_denoise: bool = False,
@@ -228,6 +230,12 @@ class HandModel:
             device=device,
             credential_path=resolve_credential_path(credential_path),
         ).eval()
+        if fp8_attention_qo:
+            from cosmos3_h_dreams._runtime import _fp8
+
+            _fp8.preflight(device)
+            _fp8.quantize_attention_qo(self.net)
+
         self.quantization_info = install_overlays(self.net, overlays, fp8_mlp_layers) if overlays else None
         if overlays:
             print(f"[cosmos3-h-dreams] Experimental {precision} enabled: {self.quantization_info}", flush=True)

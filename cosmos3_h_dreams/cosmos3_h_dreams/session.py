@@ -131,6 +131,7 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
             reuse_cache_rope=self.config.reuse_cache_rope,
             compile_cache_refresh=self.config.compile_cache_refresh,
             attention_variant=self.config.attention_variant,
+            fp8_attention_qo=self.config.fp8_attention_qo,
             fp8_mlp_layers=self.config.fp8_mlp_layers,
             fp8_weights=self.config.fp8_weights,
             nvfp4_weights=self.config.nvfp4_weights,
