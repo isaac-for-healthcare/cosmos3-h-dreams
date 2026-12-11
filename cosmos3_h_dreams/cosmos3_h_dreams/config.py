@@ -216,9 +216,11 @@ class Cosmos3HDreamsConfig:
     overlap_cache_update: bool = False
     """Update fixed-buffer caches on a side CUDA stream."""
 
+    group_fademem_cache: bool = False
     reuse_cache_rope: bool = False
     """Experimental: reuse positional factors across FadeMem layers."""
 
+    fp8_attention_qo: bool = False
     fp8_mlp_layers: int | None = None
     """Optional count of leading FP8 generator MLPs. Remaining layers use NVFP4."""
 
@@ -308,6 +310,7 @@ class Cosmos3HDreamsConfig:
             fademem_merge_selection=self.fademem_merge_selection,
             window_frames=self.window_frames,
             overlap_cache_update=self.overlap_cache_update,
+            group_fademem_cache=self.group_fademem_cache,
             reuse_cache_rope=self.reuse_cache_rope,
             compile_cache_refresh=self.compile_cache_refresh,
             attention_variant=self.attention_variant,

@@ -142,6 +142,10 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             default=False,
         )
         parser.add_argument(
+            "--group-fademem-cache", action=argparse.BooleanOptionalAction, default=False,
+            help="Batch FadeMem copy and merge operations over groups of six generator layers.",
+        )
+        parser.add_argument(
             "--reuse-cache-rope",
             action=argparse.BooleanOptionalAction,
             default=False,
@@ -160,6 +164,10 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
         )
         parser.add_argument(
             "--compile-denoise", action=argparse.BooleanOptionalAction, default=False
+        )
+        parser.add_argument(
+            "--fp8-attention-qo", action=argparse.BooleanOptionalAction, default=False,
+            help="Use rowwise FP8 for generator attention query and output projections.",
         )
         parser.add_argument(
             "--fp8-mlp-layers", type=int, default=None, metavar="N",

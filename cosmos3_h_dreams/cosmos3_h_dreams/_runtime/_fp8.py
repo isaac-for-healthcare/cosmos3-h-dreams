@@ -12,7 +12,10 @@ from torch.nn import functional as F
 
 from cosmos3_h_dreams._runtime._weight_overlay import PROJECTIONS
 from flashdreams.accelerated.common.non_persistent_linear import NonPersistentLinear
-from flashdreams.accelerated.quantization.linear import QuantizedNonPersistentLinear
+from flashdreams.accelerated.quantization.linear import (
+    QuantizedNonPersistentLinear,
+    WeightGranularity,
+)
 from flashdreams.accelerated.quantization.quantizer import Granularity, quantize
 
 
@@ -29,24 +32,45 @@ class _LoadedFP8Linear(QuantizedNonPersistentLinear):
         self.register_buffer("weight_scale", scale, persistent=False)
 
 
+class _FP8AttentionLinear(QuantizedNonPersistentLinear):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return super().forward(x, Granularity.SLICE, out_dtype=x.dtype)
+
+
+@torch.no_grad()
+def quantize_attention_qo(net: nn.Module) -> None:
+    """Keep keys, values, cache storage, and attention arithmetic in BF16."""
+    for layer in net.layers:
+        attn = layer.gen.self_attn
+        for name in ("q_proj", "o_proj"):
+            linear = getattr(attn, name)
+            replacement = _FP8AttentionLinear(
+                linear.weight, linear.bias, WeightGranularity.PER_OUT_CHANNEL, FP8
+            )
+            setattr(attn, name, replacement)
+
+
 class FP8SwiGLU(nn.Module):
     """Share dynamic activation quantization between gate and up projections."""
 
     def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
         super().__init__()
-        for name in PROJECTIONS:
-            self.add_module(
-                name,
-                _LoadedFP8Linear(tensors[name + ".weight"], tensors[name + ".scale"]),
-            )
+        # Rowwise scales belong to output channels, so concatenating rows
+        # preserves the existing weight quantization for both projections.
+        self.gate_up = _LoadedFP8Linear(
+            torch.cat((tensors["gate_proj.weight"], tensors["up_proj.weight"])),
+            torch.cat((tensors["gate_proj.scale"], tensors["up_proj.scale"])),
+        )
+        self.down_proj = _LoadedFP8Linear(
+            tensors["down_proj.weight"], tensors["down_proj.scale"]
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.numel() == 0:
             return x.clone()
         with torch.cuda.device(x.device if x.is_cuda else -1):
             quantized, scale = quantize(x, FP8, Granularity.SLICE, axis=-1)
-            gate = self.gate_proj(quantized, scale, out_dtype=x.dtype)
-            up = self.up_proj(quantized, scale, out_dtype=x.dtype)
+            gate, up = self.gate_up(quantized, scale, out_dtype=x.dtype).chunk(2, dim=-1)
             # Make rounding explicit: Inductor otherwise removes the intermediate
             # BF16 SiLU rounding, moving values across the downstream FP8 bins.
             # Round once after the FP32 product in both modes.

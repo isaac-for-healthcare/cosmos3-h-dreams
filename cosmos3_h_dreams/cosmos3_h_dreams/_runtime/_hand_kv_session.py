@@ -116,6 +116,7 @@ def validate_cache_options(
     fademem_merge_selection: str = "age",
     window_frames: int = DEFAULT_WINDOW_FRAMES,
     overlap_cache_update: bool = False,
+    group_fademem_cache: bool = False,
     reuse_cache_rope: bool = False,
     compile_cache_refresh: bool = False,
     attention_variant: str = "default",
@@ -191,6 +192,8 @@ def validate_cache_options(
         raise ValueError("split refresh attention requires compile_cache_refresh=True")
     if attention_variant == "refresh-split-gqa" and not sdpa_supports_native_gqa():
         raise ValueError("refresh-split-gqa requires PyTorch SDPA with native GQA support")
+    if group_fademem_cache and cache_mode != "fademem":
+        raise ValueError("group_fademem_cache requires cache_mode='fademem'")
     if reuse_cache_rope and cache_mode != "fademem":
         raise ValueError("reuse_cache_rope requires cache_mode='fademem'")
     if compile_cache_refresh:
@@ -299,6 +302,7 @@ class HandKVSession:
         fademem_beta: float = 0.3,
         fademem_merge_selection: str = "age",
         overlap_cache_update: bool = False,
+        group_fademem_cache: bool = False,
         reuse_cache_rope: bool = False,
         compile_cache_refresh: bool = False,
         attention_variant: str = "default",
@@ -369,6 +373,7 @@ class HandKVSession:
         self.cache_mode = str(cache_mode)
         self.cache_refresh_mode = str(cache_refresh_mode)
         self.overlap_cache_update = bool(overlap_cache_update)
+        self.group_fademem_cache = bool(group_fademem_cache)
         self.reuse_cache_rope = bool(reuse_cache_rope)
         self.compile_cache_refresh = bool(compile_cache_refresh)
         self.attention_variant = attention_variant
@@ -384,6 +389,7 @@ class HandKVSession:
             fademem_merge_selection=fademem_merge_selection,
             window_frames=max(0, int(window_frames)),
             overlap_cache_update=self.overlap_cache_update,
+            group_fademem_cache=self.group_fademem_cache,
             reuse_cache_rope=self.reuse_cache_rope,
             compile_cache_refresh=self.compile_cache_refresh,
             attention_variant=self.attention_variant,
@@ -404,10 +410,15 @@ class HandKVSession:
         )
         self._pending_cache: list[tuple[torch.cuda.Event, tuple[Tensor, Tensor]]] = []
 
+        self._compiled_final_kv = None
         self._compiled_refresh_layer = None
         if self.compile_cache_refresh:
             from cosmos3_h_dreams._runtime._network import _MoTLayer
 
+            if self.group_fademem_cache:
+                self._compiled_final_kv = torch.compile(
+                    _MoTLayer.gen_cache_kv, fullgraph=True, dynamic=False, mode="default"
+                )
             # Compile only stateless tensor work. Default mode does not own CUDA
             # graphs; cache mutation and side-stream ordering remain eager.
             self._compiled_refresh_layer = torch.compile(
@@ -543,6 +554,7 @@ class HandKVSession:
                 chunk_frames=self.chunk_size,
                 positions=self._positions,
                 spec=self.spec,
+                group_fademem_cache=self.group_fademem_cache,
                 reuse_cache_rope=self.reuse_cache_rope,
             )
             self.cache = None
@@ -930,13 +942,21 @@ class HandKVSession:
             block = self._per_frame_tokens if split else None
             within = None if split else self._causal_within(n_frames)
             native_gqa = self.native_gqa_attention or (split and self.attention_variant == "refresh-split-gqa")
+            layers = self._layer_list()
             with sdpa_kernel_context(torch, self.sdpa_backend):
                 for layer, (text_k, text_v), (hist_k, hist_v) in zip(
-                    self._layer_list(),
+                    layers,
                     self.fademem.text,
                     self.fademem.history(),
                     strict=True,
                 ):
+                    if (
+                        layer is layers[-1]
+                        and compiled_layer is not None
+                        and self._compiled_final_kv is not None
+                    ):
+                        committed.append(self._compiled_final_kv(layer, h, cos, sin))
+                        continue
                     compute = (
                         compiled_layer
                         if compiled_layer is not None

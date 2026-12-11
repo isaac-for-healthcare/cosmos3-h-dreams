@@ -44,7 +44,18 @@ class NVFP4SwiGLU(nn.Module):
 
     def __init__(self, tensors):
         super().__init__()
-        for name in PROJECTIONS:
+        self.gate_up = None
+        names = PROJECTIONS
+        if torch.equal(tensors["gate_proj.global"], tensors["up_proj.global"]):
+            # The swizzled scale layout is concatenable along output rows
+            # when each projection ends on a full 128-row tile.
+            self.gate_up = NVFP4Linear(
+                torch.cat((tensors["gate_proj.weight"], tensors["up_proj.weight"])),
+                torch.cat((tensors["gate_proj.scale"], tensors["up_proj.scale"])),
+                tensors["gate_proj.global"],
+            )
+            names = ("down_proj",)
+        for name in names:
             self.add_module(
                 name,
                 NVFP4Linear(
@@ -59,7 +70,10 @@ class NVFP4SwiGLU(nn.Module):
             return x.clone()
         shape = x.shape
         quantized = quantize(x.reshape(-1, shape[-1]).contiguous())
-        gate, up = self.gate_proj(*quantized), self.up_proj(*quantized)
+        if self.gate_up is None:
+            gate, up = self.gate_proj(*quantized), self.up_proj(*quantized)
+        else:
+            gate, up = self.gate_up(*quantized).chunk(2, dim=-1)
         # Match the FP8 path: explicit BF16 rounding after the FP32 product.
         hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
         return self.down_proj(*quantize(hidden)).reshape(shape)

@@ -31,6 +31,17 @@ if TYPE_CHECKING:
     from cosmos3_h_dreams._runtime._spec import Cosmos3HDreamsSpec
 
 
+def _group_layers(layers: Sequence[LayerKV], enabled: bool) -> list[LayerKV]:
+    """Share cache operations across layers with the same frame layout."""
+    if not enabled:
+        return list(layers)
+    grouped = []
+    for start in range(0, len(layers), 6):
+        keys, values = zip(*layers[start:start + 6], strict=True)
+        grouped.append((torch.cat(keys), torch.cat(values)))
+    return grouped
+
+
 class CosmosFadeMem:
     """Own fixed text context, phase-free temporal memory, and attention views."""
 
@@ -46,18 +57,21 @@ class CosmosFadeMem:
         chunk_frames: int,
         positions: Callable[[int, int], Tensor],
         spec: Cosmos3HDreamsSpec,
+        group_fademem_cache: bool = False,
         reuse_cache_rope: bool = False,
     ) -> None:
         """Seed memory from text plus one clean frame in the normal Cosmos cache."""
         self.chunk_frames = chunk_frames
         self.positions: Callable[[int, int], Tensor] = positions
         self.spec = spec
+        self.group_fademem_cache = bool(group_fademem_cache)
         self.reuse_cache_rope = bool(reuse_cache_rope)
         self.text = [
             (layer["k"][:, :, :n_text].clone(), layer["v"][:, :, :n_text].clone())
             for layer in cache
         ]
-        self.seed = [
+        self._batch = cache[0]["k"].shape[0]
+        self.seed = _group_layers([
             (
                 self.rotate_temporal(
                     layer["k"][:, :, n_text:], positions(0, 1), inverse=True
@@ -65,7 +79,7 @@ class CosmosFadeMem:
                 layer["v"][:, :, n_text:].clone(),
             )
             for layer in cache
-        ]
+        ], self.group_fademem_cache)
         self.seed_descriptor = (
             seed_latent.detach().reshape(1, -1).float().clone()
             if merge_selection == "cosine" and seed_latent is not None
@@ -79,9 +93,12 @@ class CosmosFadeMem:
             descriptors=self.seed_descriptor,
         )
         self.prepared = []
+        self._prepared_groups = []
         for key, value in self.memory.layers(full_capacity=True):
             # Values have no positional phase: read the original fixed buffer.
-            self.prepared.append((torch.zeros_like(key), value))
+            prepared = torch.zeros_like(key)
+            self._prepared_groups.append(prepared)
+            self.prepared.extend(zip(prepared.split(self._batch), value.split(self._batch), strict=True))
         self.mask = torch.zeros(
             n_text + capacity * self.memory.tokens_per_frame,
             dtype=torch.bool,
@@ -105,14 +122,20 @@ class CosmosFadeMem:
         *,
         inverse: bool = False,
         factors: tuple[Tensor, Tensor] | None = None,
+        out: Tensor | None = None,
     ) -> Tensor:
         """Remove/reapply temporal mRoPE, optionally reusing per-operation factors."""
         cos, sin = self._temporal_factors(positions) if factors is None else factors
+        if self.group_fademem_cache and key.is_cuda and key.dtype == torch.bfloat16 and key.shape[-1] == 128:
+            from cosmos3_h_dreams._runtime._cache_rope_kernel import rotate
+
+            return rotate(key, cos, sin, inverse, out)
         x = key.float()
         half = x.shape[-1] // 2
         rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
         sign = -1 if inverse else 1
-        return (x * cos[None, None] + sign * rotated * sin[None, None]).to(key.dtype)
+        result = (x * cos[None, None] + sign * rotated * sin[None, None]).to(key.dtype)
+        return result if out is None else out.copy_(result)
 
     @torch.no_grad()
     def prepare(
@@ -123,12 +146,10 @@ class CosmosFadeMem:
         positions = torch.cat([self.positions(center, 1) for center in centers], dim=1)
         valid = self.memory.count * self.memory.tokens_per_frame
         factors = self._temporal_factors(positions) if self.reuse_cache_rope else None
-        for (key, _), (prepared_k, _) in zip(
-            self.memory.layers(), self.prepared, strict=True
+        for (key, _), prepared_k in zip(
+            self.memory.layers(), self._prepared_groups, strict=True
         ):
-            prepared_k[:, :, :valid].copy_(
-                self.rotate_temporal(key, positions, factors=factors)
-            )
+            self.rotate_temporal(key, positions, factors=factors, out=prepared_k[:, :, :valid])
         self.mask.zero_()
         self.mask[: self.text[0][0].shape[2] + valid] = True
         self.valid_length.fill_(self.text[0][0].shape[2] + valid)
@@ -155,7 +176,7 @@ class CosmosFadeMem:
             start,
             [
                 (self.rotate_temporal(k, positions, inverse=True, factors=factors), v)
-                for k, v in layers
+                for k, v in _group_layers(layers, self.group_fademem_cache)
             ],
             descriptors=descriptors,
         )
