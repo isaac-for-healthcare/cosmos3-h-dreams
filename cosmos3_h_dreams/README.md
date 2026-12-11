@@ -308,6 +308,25 @@ refresh in the control and keep the checkpoint, overlay and denoising steps
 identical. The four-step `cache_refresh_probe` accepts the same option with
 `--mode compiled`.
 
+### Weight overlay requirements
+
+Download the original BF16 checkpoint together with the quantized weight
+overlays for the same model and denoising step count.
+
+| Inference configuration | Required downloads |
+|---|---|
+| BF16 | Original BF16 checkpoint |
+| FP8 | Original BF16 checkpoint and matching FP8 overlay |
+| NVFP4 | Original BF16 checkpoint and matching NVFP4 overlay |
+| Mixed FP8/NVFP4 | Original BF16 checkpoint and both matching overlays |
+
+Pass the BF16 checkpoint through `--checkpoint`. At startup, the runtime loads
+the complete model from this file, verifies the selected overlays against its
+checksum, and replaces the selected generator MLPs with quantized implementations.
+The other parameters retain their original precision. With `--fp8-attention-qo`,
+the runtime also quantizes generator attention query and output projections.
+This preparation happens before the measured inference interval.
+
 Use a single overlay for uniform precision, or pass both directories with
 `--fp8-mlp-layers N` to use FP8 for the first N generator MLPs and NVFP4 for
 the remaining layers. For example, append the following to the four-step replay

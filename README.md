@@ -36,6 +36,14 @@ Place your checkpoint at `data_local/checkpoints/model.safetensors` and scene PN
 [real-time configuration](cosmos3_h_dreams/configs/real_time_2steps.yaml) uses the available example data in [example_data/scenes](./assets/example_data/scenes/); edit
 that file if your assets live elsewhere.
 
+For FP8 or NVFP4 inference, download both the original BF16 checkpoint and the
+matching quantized weight overlay. Pass the BF16 file through `--checkpoint`
+and the overlay directory through `--fp8-weights` or `--nvfp4-weights`.
+Mixed FP8/NVFP4 inference requires the BF16 checkpoint and both overlays.
+Use assets matching your two-step or four-step model. See the
+[weight overlay requirements](cosmos3_h_dreams/README.md#weight-overlay-requirements)
+for how these files are loaded.
+
 For the headset browser, generate an HTTPS certificate. Replace `<server-LAN-IP>`
 with the server address reachable from the headset:
 
