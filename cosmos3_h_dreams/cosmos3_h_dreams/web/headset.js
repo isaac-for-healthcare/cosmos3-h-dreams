@@ -95,11 +95,14 @@ async function refreshModelStatus() {
   }
 }
 function send(payload) {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+  if (socket?.readyState !== WebSocket.OPEN) return;
+  // Sample a fresh pose on the next XR frame when the outgoing queue drains.
+  if (payload.type === "xr_frame" && socket.bufferedAmount > 0) return;
+  socket.send(JSON.stringify(payload));
 }
 
 function connectVideo() {
-  video.src = `/video?t=${Date.now()}`;
+  video.src = `/video?eager=1&t=${Date.now()}`;
   video.onerror = () => show("Video connection lost · Reconnect the page");
   show("Controller: connected · Video: MJPEG");
 }

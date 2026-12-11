@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import math
@@ -27,6 +28,7 @@ import os
 import ssl
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +60,15 @@ HEADSET_PRESETS = {
     "headset-base": {
         "headset_input_fps": 30.0,
         "display_fps": 20,
+    },
+    "headset-30fps-lead265": {
+        "headset_input_fps": 30.0,
+        "display_fps": 30,
+        "gpu_frame_conversion": True,
+        "dedicated_inference_thread": True,
+        "deadline_pacing": True,
+        "overlap_playback": True,
+        "generation_lead_ms": 265,
     },
 }
 
@@ -134,10 +145,16 @@ class LatestHeadsetFrames:
 class MjpegFrames:
     """Convert model frames for Pillow JPEG encoding."""
 
+    def __init__(self, *, gpu_frame_conversion: bool = False) -> None:
+        self.gpu_frame_conversion = gpu_frame_conversion
+
     def prepare_result_frames(self, result: StepResult) -> tuple[Any, ...]:
         video = result.video_chunk
         timing = result.metadata.get("profile_timing")
         started = time.perf_counter() if timing else None
+        if self.gpu_frame_conversion and video.is_cuda and video.is_floating_point():
+            # Match the host float32 scaling and transfer one byte per channel.
+            video = ((video.float() + 1.0) / 2.0 * 255.0).clamp(0, 255).byte()
         frames = tuple(
             rgb_array_to_uint8_frames(
                 video,
@@ -161,9 +178,25 @@ class HeadsetServer:
         frames: LatestHeadsetFrames,
         display_fps: int = 30,
         overlap_playback: bool = True,
+        deadline_pacing: bool = False,
+        gpu_frame_conversion: bool = False,
+        dedicated_inference_thread: bool = False,
+        generation_lead_ms: float = 0.0,
         scenes: dict[str, Cosmos3HDreamsConfig] | None = None,
         scene_labels: dict[str, str] | None = None,
     ) -> None:
+        if not math.isfinite(generation_lead_ms) or generation_lead_ms < 0:
+            raise ValueError("generation_lead_ms must be finite and nonnegative")
+        if generation_lead_ms and not (overlap_playback and deadline_pacing):
+            raise ValueError("generation_lead_ms requires overlapping deadline pacing")
+        self.deadline_pacing = deadline_pacing
+        self.generation_lead_ms = generation_lead_ms
+        self._next_block_due_s: float | None = None
+        self._generation_wakeup = asyncio.Event()
+        self._inference_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="dreams-inference")
+            if dedicated_inference_thread else None
+        )
         self.scenes = scenes or {}
         self.scene_labels = scene_labels or {}
         self.active_scene = next(iter(self.scenes), None)
@@ -173,6 +206,7 @@ class HeadsetServer:
         self.frames = frames
         self.display_fps = display_fps
         self.overlap_playback = overlap_playback
+        self.gpu_frame_conversion = gpu_frame_conversion
         self._profile_control = getattr(session, "profile_control", False)
         self._last_publish_s: float | None = None
         self._jpeg: bytes | None = None
@@ -192,7 +226,7 @@ class HeadsetServer:
     async def start(self) -> None:
         """Load the model and begin the asynchronous generation loop."""
         try:
-            await asyncio.to_thread(self.session.init)
+            await self._run_inference(self.session.init)
         except Exception:
             self.session.model_status = "Model startup failed — check server logs"
             logging.getLogger(__name__).exception(
@@ -203,26 +237,44 @@ class HeadsetServer:
         self.runtime_ready = True
         self._producer = asyncio.create_task(self._generate())
 
+    async def _run_inference(self, function, *args):
+        """Run GPU-related work on the selected worker with its caller's context."""
+        if self._inference_executor is None:
+            return await asyncio.to_thread(function, *args)
+        return await asyncio.get_running_loop().run_in_executor(
+            self._inference_executor, contextvars.copy_context().run, function, *args
+        )
+
     async def close(self) -> None:
         """Stop controller sampling, video delivery, and the model session."""
+        if self._closed:
+            return
         self._closed = True
+        self._clear_generation_deadline()
         self.runtime_ready = False
         self._ready.set()
         async with self._jpeg_changed:
             self._jpeg_changed.notify_all()
         if self.source is not None:
             self.source.close()
-        if self._producer is not None:
-            await self._producer
-        await self.reset_video()
-        if self.socket is not None:
-            await self.socket.close()
-        await asyncio.to_thread(self.session.close)
+        try:
+            if self._producer is not None:
+                await self._producer
+            await self.reset_video()
+            if self.socket is not None:
+                await self.socket.close()
+        finally:
+            try:
+                await self._run_inference(self.session.close)
+            finally:
+                if self._inference_executor is not None:
+                    self._inference_executor.shutdown(wait=True)
 
     async def reset_video(self) -> None:
         """Clear the current MJPEG image and invalidate in-flight playback."""
         self._ready.clear()
         self._last_publish_s = None
+        self._clear_generation_deadline()
         async with self._jpeg_changed:
             self._jpeg = None
             self._jpeg_version += 1
@@ -254,9 +306,27 @@ class HeadsetServer:
         done = asyncio.get_running_loop().create_future()
         self._scene_request = (name, done)
         self._scene_changed.set()
+        self._clear_generation_deadline()
         if self.source is not None:
             self.source.request_restart()
         await asyncio.shield(done)
+
+    def _clear_generation_deadline(self) -> None:
+        self._next_block_due_s = None
+        self._generation_wakeup.set()
+
+    async def _wait_for_generation_slot(self, track: MjpegFrames) -> None:
+        """Acquire the next action window near the previous block's playback end."""
+        # Let the overlapping publisher set its estimate before reading it.
+        await asyncio.sleep(0)
+        if (self._next_block_due_s is None or self._closed or self.track is not track
+                or not self._ready.is_set() or self._scene_request is not None):
+            return
+        delay = self._next_block_due_s - self.generation_lead_ms / 1000 - time.perf_counter()
+        if delay > 0:
+            self._generation_wakeup.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._generation_wakeup.wait(), timeout=delay)
 
     async def _generate(self) -> None:
         playback: asyncio.Task[None] | None = None
@@ -270,7 +340,7 @@ class HeadsetServer:
                             await playback
                         playback = None
                     try:
-                        await asyncio.to_thread(
+                        await self._run_inference(
                             self.session.switch_scene, self.scenes[name]
                         )
                     except Exception:
@@ -316,6 +386,11 @@ class HeadsetServer:
                 if self.socket is None or track is None:
                     self._ready.clear()
                     continue
+                if self.generation_lead_ms and playback is not None:
+                    await self._wait_for_generation_slot(track)
+                    if (self._closed or self.track is not track or not self._ready.is_set()
+                            or self._scene_request is not None):
+                        continue
                 requirements = self.session.next_step_requirements()
                 if requirements is None:
                     if playback is not None:
@@ -330,12 +405,12 @@ class HeadsetServer:
                 cycle_started = time.perf_counter()
                 profile = self._profile
                 try:
-                    result = await asyncio.to_thread(self.session.step, window)
+                    result = await self._run_inference(self.session.step, window)
                 except RuntimeError:
                     if self._closed:
                         return
                     raise
-                if self._scene_request is not None:
+                if self._scene_request is not None or self._closed:
                     continue
                 if result.metadata.get("action_rows") == 0 and playback is not None:
                     playback.cancel()
@@ -343,6 +418,7 @@ class HeadsetServer:
                         await playback
                     playback = None
                     self._last_publish_s = None
+                    self._clear_generation_deadline()
                 if result.metadata.get("profile_reset"):
                     self.frames.clear()
                     await self._reset_profile(connected=True)
@@ -362,7 +438,7 @@ class HeadsetServer:
                         emit("frame_ids", epoch=profile.epoch, step=result.step_index,
                              first_frame_id=frame_ids.start, count=len(frame_ids),
                              action_samples=result.metadata["profile_actions"])
-                    frames = await asyncio.to_thread(
+                    frames = await self._run_inference(
                         track.prepare_result_frames, result
                     )
                     if self._scene_request is not None:
@@ -421,6 +497,12 @@ class HeadsetServer:
     ) -> None:
         """Publish one block in order, pacing frames at the display rate."""
         playback_started = time.perf_counter()
+        period = 1 / self.display_fps
+        if self.generation_lead_ms > 0 and result.metadata.get("action_rows"):
+            first_due = playback_started
+            if self._last_publish_s is not None:
+                first_due = max(first_due, self._last_publish_s + period)
+            self._next_block_due_s = first_due + len(frames) * period
         publication_intervals = []
         jpeg_s = 0.0
         boundary_s = None
@@ -448,6 +530,13 @@ class HeadsetServer:
             else:
                 jpeg = await asyncio.to_thread(encode_rgb_frame_to_jpeg, frame)
             jpeg_s += asyncio.get_running_loop().time() - started
+            if self.deadline_pacing:
+                pacing_started = time.perf_counter()
+                if self._last_publish_s is not None:
+                    # Anchor across blocks to the last actual publish so a late
+                    # encode cannot cause a burst of catch-up frames.
+                    await asyncio.sleep(max(0, self._last_publish_s + period - pacing_started))
+                pacing_elapsed = time.perf_counter() - pacing_started
             if (
                 self._closed or self.track is not track
                 or not self._ready.is_set()
@@ -476,10 +565,11 @@ class HeadsetServer:
             if self._profile_control and self._last_publish_s is not None:
                 publication_intervals.append(published - self._last_publish_s)
             self._last_publish_s = published
-            pacing = max(0, 1 / self.display_fps - (asyncio.get_running_loop().time() - started))
-            await asyncio.sleep(pacing)
+            if not self.deadline_pacing:
+                await asyncio.sleep(max(0, period - (asyncio.get_running_loop().time() - started)))
+                pacing_elapsed = time.perf_counter() - published
             if frame_id and frame_profile["steady"]:
-                profile.measure("publication_pacing", time.perf_counter() - published)
+                profile.measure("publication_pacing", pacing_elapsed)
         if self._profile_control and result.metadata.get("profile_steady"):
             emit("publication_control", step=result.step_index, frames=len(frames),
                  intervals_s=publication_intervals)
@@ -558,7 +648,7 @@ def create_app(manager: HeadsetServer) -> web.Application:
             manager.frames.clear()
             if manager.source is not None:
                 manager.source.reset_calibration()
-            manager.track = MjpegFrames()
+            manager.track = MjpegFrames(gpu_frame_conversion=manager.gpu_frame_conversion)
             await manager._reset_profile(connected=True)
             manager._ready.set()
             async for message in ws:
@@ -572,6 +662,7 @@ def create_app(manager: HeadsetServer) -> web.Application:
                     if payload.get("type") == "reset":
                         if manager.source is not None:
                             manager.source.request_restart()
+                        manager._clear_generation_deadline()
                     elif payload.get("type") == "profile_clock" and manager._profile:
                         profile = manager._profile
                         sent = payload.get("sent")
@@ -618,6 +709,12 @@ def create_app(manager: HeadsetServer) -> web.Application:
         )
         await response.prepare(request)
         version = -1
+        # Bundle the next part's headers for native browser image decoding.
+        # Generic multipart readers use Content-Length to avoid read-ahead.
+        eager = request.query.get("eager") == "1"
+        part_header = b"--frame\r\nContent-Type: image/jpeg\r\n"
+        eager_header = part_header + b"\r\n"
+        prefix = eager_header
         try:
             while not manager._closed:
                 async with manager._jpeg_changed:
@@ -639,13 +736,12 @@ def create_app(manager: HeadsetServer) -> web.Application:
                 if manager._closed:
                     break
                 if jpeg is not None:
-                    part = (
-                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                        + str(len(jpeg)).encode()
-                        + b"\r\n\r\n"
-                        + jpeg
-                        + b"\r\n"
-                    )
+                    if eager:
+                        part = prefix + jpeg + b"\r\n" + eager_header
+                        prefix = b""
+                    else:
+                        length = f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                        part = part_header + length + jpeg + b"\r\n"
                     await asyncio.wait_for(response.write(part), timeout=5)
         except (ConnectionError, TimeoutError):
             pass
@@ -746,9 +842,26 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--display-fps", type=int, default=30)
     parser.add_argument("--print-actions", action="store_true")
     parser.add_argument(
+        "--deadline-pacing", action=argparse.BooleanOptionalAction, default=False,
+        help="Encode each JPEG ahead of its publication deadline",
+    )
+    parser.add_argument(
+        "--dedicated-inference-thread", action=argparse.BooleanOptionalAction, default=False,
+        help="Keep model initialization, inference and RGB conversion on one worker",
+    )
+    parser.add_argument(
+        "--generation-lead-ms", type=float, default=0.0,
+        help="Start generation this many milliseconds before the next MJPEG block is due "
+        "(requires overlapping deadline pacing, 0 disables)",
+    )
+    parser.add_argument(
         "--headset-input-fps",
         type=float,
         help="Acquire measured action windows at this rate, independently of model --fps",
+    )
+    parser.add_argument(
+        "--gpu-frame-conversion", action=argparse.BooleanOptionalAction, default=False,
+        help="Convert floating-point RGB to uint8 on CUDA before host transfer",
     )
     parser.add_argument(
         "--overlap-playback",
@@ -814,15 +927,26 @@ def main(argv: list[str] | None = None) -> None:
         headset=os.environ.get("COSMOS3_H_DREAMS_PROFILE_HEADSET"),
         headset_preset=headset_preset, input_fps=input_fps,
         publication_fps=network.display_fps, overlap_playback=network.overlap_playback,
+        gpu_frame_conversion=network.gpu_frame_conversion,
+        deadline_pacing=network.deadline_pacing,
+        dedicated_inference_thread=network.dedicated_inference_thread,
+        generation_lead_ms=network.generation_lead_ms,
     )
-    manager = HeadsetServer(
-        session=session,
-        frames=frames,
-        display_fps=network.display_fps,
-        overlap_playback=network.overlap_playback,
-        scenes=application.scenes,
-        scene_labels=application.scene_labels,
-    )
+    try:
+        manager = HeadsetServer(
+            session=session,
+            frames=frames,
+            display_fps=network.display_fps,
+            overlap_playback=network.overlap_playback,
+            gpu_frame_conversion=network.gpu_frame_conversion,
+            deadline_pacing=network.deadline_pacing,
+            dedicated_inference_thread=network.dedicated_inference_thread,
+            generation_lead_ms=network.generation_lead_ms,
+            scenes=application.scenes,
+            scene_labels=application.scene_labels,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if config.normalizer is None:
         print(
             "[headset-mjpeg] no checkpoint normalizer supplied; "

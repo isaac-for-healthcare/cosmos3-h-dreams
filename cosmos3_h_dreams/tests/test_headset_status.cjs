@@ -61,3 +61,21 @@ checkFrame(4);
 now += 10000;
 checkFrame(4);
 console.log("VR success messages hide after two seconds; loading and errors stay visible.");
+
+const sent = [];
+context.WebSocket.OPEN = 1;
+context.testSocket = { readyState: 1, bufferedAmount: 64, send: raw => sent.push(JSON.parse(raw)) };
+vm.runInContext(`
+  socket = testSocket;
+  send({ type: "xr_frame", profile_sample_id: 1 });
+  send({ type: "reset" });
+  send({ type: "profile_draws" });
+  send({ type: "profile_clock" });
+  socket.bufferedAmount = 0;
+  send({ type: "xr_frame", profile_sample_id: 2 });
+`, context);
+assert.deepEqual(sent, [
+  { type: "reset" }, { type: "profile_draws" }, { type: "profile_clock" },
+  { type: "xr_frame", profile_sample_id: 2 },
+]);
+console.log("A busy WebSocket skips stale poses and sends commands and profile telemetry.");
