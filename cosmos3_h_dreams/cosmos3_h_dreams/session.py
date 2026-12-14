@@ -41,7 +41,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from ._runtime._weight_overlay import mlp_precision
 from .config import Cosmos3HDreamsConfig
-from .inputs import prepare_scene
+from .inputs import MODEL_ACTION_DIM, prepare_scene
 from .model import Cosmos3HDreamsModel
 from .headset import GenerationRestartRequested, HeadsetActionSource
 from .profiling import ChunkTiming, GpuClock, emit, manifest, summary, warmup_chunks
@@ -94,14 +94,6 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
         if self._model is not None:
             return
         print(f"[cosmos3-h-dreams] {self.model_status}", flush=True)
-        if self.config.reuse_cache_rope:
-            print("[cosmos3-h-dreams] Experimental cache positional-factor reuse enabled.", flush=True)
-        if self.config.compile_cache_refresh:
-            print(
-                "[cosmos3-h-dreams] Experimental compiled cache refresh enabled; "
-                "rollout numerics may differ. Disable with --no-compile-cache-refresh.",
-                flush=True,
-            )
         if self.config.compile_denoise:
             os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
             os.environ.setdefault(
@@ -121,7 +113,6 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
             chunk_size=self.config.chunk_size,
             denoise_steps=self.config.denoise_steps,
             decoder=self.config.decoder,
-            credential_path=self.config.credential_path,
             window_frames=self.config.window_frames,
             cache_mode=self.config.cache_mode,
             fademem_slots=self.config.fademem_slots,
@@ -131,11 +122,11 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
             group_fademem_cache=self.config.group_fademem_cache,
             reuse_cache_rope=self.config.reuse_cache_rope,
             compile_cache_refresh=self.config.compile_cache_refresh,
-            attention_variant=self.config.attention_variant,
+            attention_variant=self.config.effective_attention_variant,
             fp8_attention_qo=self.config.fp8_attention_qo,
-            fp8_mlp_layers=self.config.fp8_mlp_layers,
-            fp8_weights=self.config.fp8_weights,
-            nvfp4_weights=self.config.nvfp4_weights,
+            fp8_mlp_layers=self.config.active_fp8_mlp_layers,
+            fp8_weights=self.config.active_fp8_weights,
+            nvfp4_weights=self.config.active_nvfp4_weights,
             compile_denoise=self.config.compile_denoise,
             compile_denoise_mode=self.config.compile_denoise_mode,
             cuda_graph_denoise=self.config.cuda_graph_denoise,
@@ -163,13 +154,6 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
             headset_source = self._headset_source_factory(
                 fps=self.config.fps,
                 normalizer=self.config.normalizer,
-                transport=self.config.headset_transport,
-                relay_url=self.config.headset_relay_url,
-                port=self.config.headset_port,
-                startup_timeout_s=self.config.headset_startup_timeout_s,
-                manual_xr=self.config.headset_manual_xr,
-                jaw_open=self.config.headset_jaw_open,
-                jaw_closed=self.config.headset_jaw_closed,
             )
             headset_source.start()
             self._headset_source = headset_source
@@ -208,6 +192,55 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
         else:
             self.model_status = "Model ready"
         print(f"[cosmos3-h-dreams] {self.model_status}", flush=True)
+
+    def measure_steady_chunk_s(
+        self,
+        *,
+        sample_chunks: int = 3,
+        gpu_frame_conversion: bool = True,
+    ) -> float:
+        """Measure median steady-state chunk compute, decode, and host-transfer time."""
+        model, rollout = self._require_runtime()
+        scene = self._require_scene()
+        previous_status = self.model_status
+        self.model_status = "Calibrating frame rate…"
+        print(f"[cosmos3-h-dreams] {self.model_status}", flush=True)
+        device = torch.device(self.config.device)
+        is_cuda = device.type == "cuda"
+        if self.config.cache_mode == "fademem":
+            fill_steps = max(
+                1, -(-(self.config.fademem_slots - 1) // self.config.chunk_size)
+            )
+        else:
+            fill_steps = max(1, self.config.window_frames // self.config.chunk_size)
+        action_dim = int(getattr(rollout, "action_dim", MODEL_ACTION_DIM))
+        zero_action = torch.zeros(
+            self.actions_per_step,
+            action_dim,
+            device=device,
+            dtype=torch.float32,
+        )
+        samples: list[float] = []
+        try:
+            for index in range(fill_steps + max(1, sample_chunks)):
+                if index == fill_steps and is_cuda:
+                    torch.cuda.synchronize(device)
+                started = time.perf_counter()
+                latents = rollout.step(zero_action)
+                video = model.decode_tensor(torch.cat(latents, dim=1))
+                if gpu_frame_conversion and video.is_cuda and video.is_floating_point():
+                    video = ((video.float() + 1.0) / 2.0 * 255.0).clamp(0, 255).byte()
+                _ = video.detach().to("cpu", non_blocking=False)
+                elapsed = time.perf_counter() - started
+                if index >= fill_steps:
+                    samples.append(elapsed)
+        finally:
+            rollout.wait_for_pending_cache_update(block=True)
+            model.release_session(scene, rollout)
+            self._rollout = model.new_session(scene)
+            self.model_status = previous_status
+        samples.sort()
+        return samples[len(samples) // 2]
 
     def session_info(self) -> SessionInfo:
         """Return the output contract for the selected action source."""
@@ -542,7 +575,11 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
         first = self._profile_steps[0]
         skip = warmup_chunks(self.config)
         steady = [record for record in self._profile_records if record["steady"]]
-        precision = mlp_precision(self.config.fp8_weights, self.config.nvfp4_weights, self.config.fp8_mlp_layers)
+        precision = mlp_precision(
+            self.config.active_fp8_weights,
+            self.config.active_nvfp4_weights,
+            self.config.active_fp8_mlp_layers,
+        )
         print("\n=== Cosmos3-H-Dreams profile (model-side; excludes MP4 encoding) ===")
         print(
             f"steps: {len(self._profile_steps)} | actions: {self._rows_consumed} | "
@@ -552,8 +589,8 @@ class Cosmos3HDreamsSession(IFlashDreamsApplicationSession):
             f"cache: {self.config.cache_mode} | "
             f"overlap: {self.config.overlap_cache_update} | "
             f"cache positional reuse: {self.config.reuse_cache_rope} | "
-            f"attention: {self.config.attention_variant} | "
-            f"experimental cache compile: {self.config.compile_cache_refresh} | "
+            f"attention: {self.config.effective_attention_variant} | "
+            f"cache compile: {self.config.compile_cache_refresh} | "
             f"generator MLP precision: {precision} | "
             f"compile: {self.config.compile_denoise} "
             f"({self.config.compile_denoise_mode}) | "

@@ -21,6 +21,6 @@ def test_gpu_frame_conversion_matches_host(dtype, layout):
     if layout == "thwc":
         video = video.permute(0, 2, 3, 1).contiguous()
     result = SimpleNamespace(video_chunk=video, layout=layout, metadata={})
-    baseline = MjpegFrames().prepare_result_frames(result)
+    baseline = MjpegFrames(gpu_frame_conversion=False).prepare_result_frames(result)
     candidate = MjpegFrames(gpu_frame_conversion=True).prepare_result_frames(result)
     np.testing.assert_array_equal(candidate, baseline)

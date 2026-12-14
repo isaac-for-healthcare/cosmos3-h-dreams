@@ -36,8 +36,21 @@ def _command(*args):
 
 def manifest(config, **launch):
     """Record the resolved workload and software before loading the model."""
-    runtime = asdict(config)
-    runtime.pop("credential_path", None)
+    runtime = {
+        **asdict(config),
+        "overlap_cache_update": config.overlap_cache_update,
+        "group_fademem_cache": config.group_fademem_cache,
+        "reuse_cache_rope": config.reuse_cache_rope,
+        "compile_cache_refresh": config.compile_cache_refresh,
+        "attention_variant": config.effective_attention_variant,
+        "compile_denoise_mode": config.compile_denoise_mode,
+        "cuda_graph_denoise": config.cuda_graph_denoise,
+        "cuda_graph_warmup_iters": config.cuda_graph_warmup_iters,
+        "fp8_attention_qo": config.fp8_attention_qo,
+        "fp8_weights": config.active_fp8_weights,
+        "nvfp4_weights": config.active_nvfp4_weights,
+        "fp8_mlp_layers": config.active_fp8_mlp_layers,
+    }
     device = torch.device(config.device)
     emit(
         "manifest",

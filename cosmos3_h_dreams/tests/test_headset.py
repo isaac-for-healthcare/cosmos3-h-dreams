@@ -156,11 +156,6 @@ def test_application_selects_headset_without_an_action_file(tmp_path) -> None:
     assert isinstance(session, Cosmos3HDreamsSession)
     assert application.supports_session_reset
     assert session.config.actions is None
-    assert session.config.headset_transport == "webxr"
-    assert (session.config.headset_jaw_open, session.config.headset_jaw_closed) == (
-        1.0,
-        -2.0,
-    )
 
 
 def test_headset_pose_rows_are_relative_to_the_window_reference() -> None:
@@ -437,6 +432,9 @@ def test_session_uses_live_headset_actions(
             initial_frame=frame,
             prompt="A robot folds a towel.",
             device="cpu",
+            chunk_size=4,
+            cache_mode="cat",
+            compile_denoise=False,
         ),
         model_factory=lambda **_kwargs: _Model(rollout),
         headset_source_factory=create_source,
@@ -452,7 +450,6 @@ def test_session_uses_live_headset_actions(
 
     assert source is not None
     assert source.started and source.closed
-    assert source.kwargs["transport"] == "webxr"
     assert result.metadata["action_rows"] == 16
     assert result.metadata["action_capture_ns"] == 1234
     assert len(rollout.actions) == 1
@@ -486,6 +483,9 @@ def test_live_session_presents_calibration_before_generation(
             prompt="A robot folds a towel.",
             device="cpu",
             fps=10.0,
+            chunk_size=4,
+            cache_mode="cat",
+            compile_denoise=False,
         ),
         model_factory=lambda **_kwargs: _Model(rollout),
         headset_source_factory=create_source,
@@ -550,6 +550,9 @@ def test_session_reset_rebuilds_rollout_from_initial_frame(
             prompt="A robot folds a towel.",
             device="cpu",
             fps=10.0,
+            chunk_size=4,
+            cache_mode="cat",
+            compile_denoise=False,
         ),
         model_factory=lambda **_kwargs: _ResetModel(),
         headset_source_factory=create_source,

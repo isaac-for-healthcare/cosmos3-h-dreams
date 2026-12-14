@@ -22,7 +22,6 @@ from cosmos3_h_dreams._runtime.fetch_checkpoint import (
 from cosmos3_h_dreams._runtime.hand_client import headset_source
 from cosmos3_h_dreams._runtime.hand_client.webxr_server import page_asset
 from cosmos3_h_dreams.app import Cosmos3HDreamsApplication
-from cosmos3_h_dreams.config import Cosmos3HDreamsConfig
 from cosmos3_h_dreams.session_config import load_session_config
 from flashdreams.recipes.taehv import impl as taehv_impl
 from flashdreams.recipes.wan.autoencoder.vae import (
@@ -148,13 +147,6 @@ def test_native_transport_is_rejected_before_headset_or_model_startup(tmp_path):
         headset_source.HeadsetSource(transport="native")
     frame = tmp_path / "frame.png"
     frame.touch()
-    with pytest.raises(ValueError, match="unknown headset transport"):
-        Cosmos3HDreamsConfig(
-            checkpoint="model.pt",
-            initial_frame=frame,
-            prompt="scene",
-            headset_transport="native",
-        )
     with pytest.raises(SystemExit) as error:
         Cosmos3HDreamsApplication().init(
             [

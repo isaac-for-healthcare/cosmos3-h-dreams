@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Paths are relative to the launch directory. Model weights and timing are shared across scenes.
+runtime:
+  # 4-step hybrid precision: FP8 for the first 12 MLP layers, NVFP4 for the rest.
+  preset: realtime-4step-hybrid
+  checkpoint: data_local/checkpoints/c3-h-d_4-step_model_bf16.safetensors
+  fp8_weights: data_local/checkpoints/fp8-v1
+  nvfp4_weights: data_local/checkpoints/nvfp4-v1
+
+headset:
+  preset: headset-auto
+  cert: cert.pem
+  key: key.pem
+  # Pass --cert and --key at launch, or put paths to them here.
+
+scenes:
+  - initial_frame: assets/example_data/scenes/*.png

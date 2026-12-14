@@ -16,15 +16,29 @@ from cosmos3_h_dreams._runtime._hand_kv_session import HandKVSession, validate_c
 pytestmark = pytest.mark.ci_cpu
 
 
-def test_cache_compile_is_off_in_every_preset(tmp_path):
+def test_realtime_presets_enable_compiled_split_refresh(tmp_path):
     frame = tmp_path / "frame.png"
     frame.touch()
-    for preset in COSMOS3_H_DREAMS_PRESETS.values():
+    fp8_dir = tmp_path / "fp8"
+    nvfp4_dir = tmp_path / "nvfp4"
+    fp8_dir.mkdir()
+    nvfp4_dir.mkdir()
+    for name, preset in COSMOS3_H_DREAMS_PRESETS.items():
+        extras = {}
+        if preset.get("precision") in {"fp8", "hybrid"}:
+            extras["fp8_weights"] = fp8_dir
+        if preset.get("precision") in {"nvfp4", "hybrid"}:
+            extras["nvfp4_weights"] = nvfp4_dir
         config = Cosmos3HDreamsConfig(**{
-            **preset, "checkpoint": "unused", "initial_frame": frame,
+            **preset, "checkpoint": "unused", "initial_frame": frame, **extras,
         })
-        assert not config.compile_cache_refresh
-        assert config.attention_variant == "default"
+        if name.startswith("realtime-"):
+            assert config.compile_cache_refresh
+            assert config.group_fademem_cache and config.reuse_cache_rope
+            assert config.effective_attention_variant in {"refresh-split-gqa", "refresh-split"}
+        else:
+            assert not config.compile_cache_refresh
+            assert config.effective_attention_variant == "default"
 
 
 @pytest.mark.parametrize("overrides, message", [

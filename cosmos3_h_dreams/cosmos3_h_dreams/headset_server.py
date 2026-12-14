@@ -28,6 +28,7 @@ import os
 import ssl
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -45,9 +46,13 @@ from cosmos3_h_dreams._runtime.hand_client.source import Observation
 from cosmos3_h_dreams._runtime.headset_controller import PROFILE_SAMPLE_KEYS, parse_xr_frame
 
 from .app import Cosmos3HDreamsApplication
-from .config import COSMOS3_H_DREAMS_PRESETS, Cosmos3HDreamsConfig
+from .config import (
+    COSMOS3_H_DREAMS_PRESETS,
+    Cosmos3HDreamsConfig,
+    resolve_model_preset,
+)
 from .headset import HeadsetActionSource
-from .profiling import ServingProfile, emit, mark_frame
+from .profiling import ServingProfile, emit, mark_frame, warmup_chunks
 from .session import Cosmos3HDreamsSession
 from .session_config import load_session_config
 
@@ -56,21 +61,96 @@ _WEB_DIR = Path(__file__).resolve().parent / "web"
 # Empirical left grip-to-pivot offset from a Meta Quest controller X-rotation trace, in metres.
 _LEFT_GRIP_PIVOT_OFFSET_M = (0.0, -0.02415, -0.04658)
 
-HEADSET_PRESETS = {
-    "headset-base": {
+DEFAULT_HEADSET_PRESET = "headset-auto"
+
+_AUTO_DISPLAY_FPS_HEADROOM = 1.12
+_AUTO_DISPLAY_FPS_OVERHEAD_S = 0.010
+_AUTO_DISPLAY_FPS_MIN = 1
+_AUTO_DISPLAY_FPS_MAX = 120
+_AUTO_LEAD_FACTOR = 1.08
+_AUTO_LEAD_MARGIN_MS = 10.0
+_AUTO_LEAD_WINDOW = 16
+
+HEADSET_PRESETS: dict[str, dict[str, object]] = {
+    "headset-auto": {
+        "headset_input_fps": "auto",
+        "display_fps": "auto",
+        "generation_lead_ms": "auto",
+        "jaw_open": 1.0,
+        "jaw_closed": -2.0,
+    },
+    "headset-20fps": {
         "headset_input_fps": 30.0,
         "display_fps": 20,
+        "generation_lead_ms": 0.0,
+        "jaw_open": 1.0,
+        "jaw_closed": -2.0,
     },
-    "headset-30fps-lead265": {
+    "headset-30fps": {
         "headset_input_fps": 30.0,
         "display_fps": 30,
-        "gpu_frame_conversion": True,
-        "dedicated_inference_thread": True,
-        "deadline_pacing": True,
-        "overlap_playback": True,
-        "generation_lead_ms": 265,
+        "generation_lead_ms": 265.0,
+        "jaw_open": 1.0,
+        "jaw_closed": -2.0,
     },
 }
+
+HEADSET_PRESET_ALIASES: dict[str, str] = {
+    "headset-base": "headset-20fps",
+    "headset-30fps-lead265": "headset-30fps",
+}
+
+
+def calibrate_serving_timing(
+    chunk_s: float,
+    frames_per_chunk: int,
+) -> tuple[int, float]:
+    """Derive steady-state ``(display_fps, generation_lead_ms)`` from chunk compute time."""
+    if not math.isfinite(chunk_s) or chunk_s <= 0:
+        raise ValueError("chunk_s must be finite and positive")
+    if frames_per_chunk <= 0:
+        raise ValueError("frames_per_chunk must be positive")
+    target_block_s = chunk_s * _AUTO_DISPLAY_FPS_HEADROOM + _AUTO_DISPLAY_FPS_OVERHEAD_S
+    display_fps = max(
+        _AUTO_DISPLAY_FPS_MIN,
+        min(_AUTO_DISPLAY_FPS_MAX, int(frames_per_chunk / target_block_s)),
+    )
+    lead_ms = round(chunk_s * 1_000.0 * _AUTO_LEAD_FACTOR + _AUTO_LEAD_MARGIN_MS, 1)
+    return display_fps, lead_ms
+
+
+def _parse_auto_int(value: str) -> int | None:
+    if value == "auto":
+        return None
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a positive integer or 'auto'") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
+
+
+def _parse_auto_float(value: str, *, allow_zero: bool = False) -> float | None:
+    if value == "auto":
+        return None
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a number or 'auto'") from exc
+    if not math.isfinite(parsed) or (parsed < 0 if allow_zero else parsed <= 0):
+        raise argparse.ArgumentTypeError(
+            "must be finite and nonnegative" if allow_zero else "must be finite and positive"
+        )
+    return parsed
+
+
+def resolve_headset_preset(name: str) -> dict[str, object]:
+    """Return a headset preset dictionary by canonical name or legacy alias."""
+    canonical = HEADSET_PRESET_ALIASES.get(name, name)
+    if canonical in HEADSET_PRESETS:
+        return HEADSET_PRESETS[canonical]
+    raise KeyError(name)
 
 
 class LatestHeadsetFrames:
@@ -99,6 +179,14 @@ class LatestHeadsetFrames:
         with self._lock:
             self._latest = None
             self._sampled_version = self._version
+            self._next_sample_ns = 0
+
+    def set_fps(self, fps: float | None) -> None:
+        """Update the pose acquisition rate limit."""
+        if fps is not None and (not math.isfinite(fps) or fps <= 0):
+            raise ValueError("fps must be finite and positive")
+        with self._lock:
+            self._period_ns = 0 if fps is None else round(1e9 / fps)
             self._next_sample_ns = 0
 
     def push(self, payload: object) -> bool:
@@ -145,7 +233,7 @@ class LatestHeadsetFrames:
 class MjpegFrames:
     """Convert model frames for Pillow JPEG encoding."""
 
-    def __init__(self, *, gpu_frame_conversion: bool = False) -> None:
+    def __init__(self, *, gpu_frame_conversion: bool = True) -> None:
         self.gpu_frame_conversion = gpu_frame_conversion
 
     def prepare_result_frames(self, result: StepResult) -> tuple[Any, ...]:
@@ -176,21 +264,32 @@ class HeadsetServer:
         *,
         session: Cosmos3HDreamsSession,
         frames: LatestHeadsetFrames,
-        display_fps: int = 30,
+        display_fps: int | None = 20,
         overlap_playback: bool = True,
-        deadline_pacing: bool = False,
-        gpu_frame_conversion: bool = False,
-        dedicated_inference_thread: bool = False,
-        generation_lead_ms: float = 0.0,
+        deadline_pacing: bool = True,
+        gpu_frame_conversion: bool = True,
+        dedicated_inference_thread: bool = True,
+        generation_lead_ms: float | None = 0.0,
+        auto_input_fps: bool = False,
         scenes: dict[str, Cosmos3HDreamsConfig] | None = None,
         scene_labels: dict[str, str] | None = None,
     ) -> None:
-        if not math.isfinite(generation_lead_ms) or generation_lead_ms < 0:
+        if display_fps is not None and display_fps <= 0:
+            raise ValueError("display_fps must be positive")
+        if generation_lead_ms is not None and (
+            not math.isfinite(generation_lead_ms) or generation_lead_ms < 0
+        ):
             raise ValueError("generation_lead_ms must be finite and nonnegative")
-        if generation_lead_ms and not (overlap_playback and deadline_pacing):
+        if (generation_lead_ms is None or generation_lead_ms > 0) and not (
+            overlap_playback and deadline_pacing
+        ):
             raise ValueError("generation_lead_ms requires overlapping deadline pacing")
         self.deadline_pacing = deadline_pacing
-        self.generation_lead_ms = generation_lead_ms
+        self._auto_display_fps = display_fps is None
+        self._auto_generation_lead = generation_lead_ms is None
+        self._auto_input_fps = auto_input_fps
+        self.generation_lead_ms = 0.0 if generation_lead_ms is None else generation_lead_ms
+        self._auto_lead_samples: deque[float] = deque(maxlen=_AUTO_LEAD_WINDOW)
         self._next_block_due_s: float | None = None
         self._generation_wakeup = asyncio.Event()
         self._inference_executor = (
@@ -204,7 +303,7 @@ class HeadsetServer:
         self._scene_changed = asyncio.Event()
         self.session = session
         self.frames = frames
-        self.display_fps = display_fps
+        self.display_fps = 20 if display_fps is None else display_fps
         self.overlap_playback = overlap_playback
         self.gpu_frame_conversion = gpu_frame_conversion
         self._profile_control = getattr(session, "profile_control", False)
@@ -224,9 +323,13 @@ class HeadsetServer:
         self._next_frame_id = 1
 
     async def start(self) -> None:
-        """Load the model and begin the asynchronous generation loop."""
+        """Load the model, calibrate auto timing if enabled, and start generation."""
         try:
             await self._run_inference(self.session.init)
+            if self._auto_display_fps or self._auto_generation_lead:
+                await self._calibrate_timing()
+            elif self._auto_input_fps:
+                self.frames.set_fps(float(self.display_fps))
         except Exception:
             self.session.model_status = "Model startup failed — check server logs"
             logging.getLogger(__name__).exception(
@@ -234,13 +337,98 @@ class HeadsetServer:
             )
             return
         self.frames.clear()
+        if self._auto_input_fps and self.source is not None:
+            self.source.reset_calibration()
         self.runtime_ready = True
         self._producer = asyncio.create_task(self._generate())
 
-    async def _run_inference(self, function, *args):
+    async def _calibrate_timing(self) -> None:
+        """Calibrate display_fps, generation_lead_ms, and auto input rate from GPU timing."""
+        measure = getattr(self.session, "measure_steady_chunk_s", None)
+        if measure is None:
+            if self._auto_input_fps:
+                self.frames.set_fps(float(self.display_fps))
+            return
+        chunk_s = await self._run_inference(
+            measure, gpu_frame_conversion=self.gpu_frame_conversion
+        )
+        frames_per_chunk = getattr(self.session, "actions_per_step", None)
+        if frames_per_chunk is None:
+            frames_per_chunk = self.session.config.chunk_size * 4
+        cal_fps, cal_lead_ms = calibrate_serving_timing(chunk_s, frames_per_chunk)
+        if self._auto_display_fps:
+            self.display_fps = cal_fps
+        if self._auto_generation_lead:
+            self.generation_lead_ms = cal_lead_ms
+            self._auto_lead_samples.clear()
+            self._auto_lead_samples.extend([chunk_s] * 4)
+        if self._auto_input_fps:
+            self.frames.set_fps(float(self.display_fps))
+        profile_launch = getattr(self.session, "profile_launch", None)
+        if isinstance(profile_launch, dict):
+            profile_launch["publication_fps"] = self.display_fps
+            profile_launch["generation_lead_ms"] = self.generation_lead_ms
+            profile_launch["calibrated_chunk_ms"] = round(chunk_s * 1_000.0, 2)
+            if self._auto_input_fps:
+                profile_launch["input_fps"] = float(self.display_fps)
+        input_hz = (
+            float(self.display_fps)
+            if self._auto_input_fps
+            else (1e9 / self.frames._period_ns if self.frames._period_ns else 0.0)
+        )
+        if getattr(self.session.config, "profile", False) or self._profile_control:
+            emit(
+                "auto_calibration",
+                calibrated_chunk_ms=round(chunk_s * 1_000.0, 2),
+                publication_fps=self.display_fps,
+                input_fps=input_hz,
+                generation_lead_ms=self.generation_lead_ms,
+            )
+        print(
+            f"[headset-mjpeg] auto-calibrated: "
+            f"steady_chunk={chunk_s * 1_000:.1f}ms -> "
+            f"display_fps={self.display_fps}, "
+            f"headset_input_fps={input_hz:g}, "
+            f"generation_lead_ms={self.generation_lead_ms:.1f}",
+            flush=True,
+        )
+
+    def _update_auto_lead(
+        self, result: StepResult, cycle_started: float, prepared: float
+    ) -> None:
+        """Adapt auto generation_lead_ms using a rolling p90 of steady chunk times."""
+        if not self._auto_generation_lead:
+            return
+        action_rows = result.metadata.get("action_rows")
+        if not action_rows:
+            return
+        metrics = getattr(result, "metrics", None)
+        if not isinstance(metrics, dict) or "input_s" not in metrics:
+            return
+        action_start = result.metadata.get("action_start", 0)
+        config = getattr(self.session, "config", None)
+        if config is not None and hasattr(config, "window_frames"):
+            if action_start // action_rows < warmup_chunks(config):
+                return
+        compute_s = prepared - cycle_started - float(metrics["input_s"])
+        if not math.isfinite(compute_s) or compute_s <= 0:
+            return
+        self._auto_lead_samples.append(compute_s)
+        ordered = sorted(self._auto_lead_samples)
+        p90 = ordered[(9 * len(ordered) - 1) // 10]
+        self.generation_lead_ms = round(
+            p90 * 1_000.0 * _AUTO_LEAD_FACTOR + _AUTO_LEAD_MARGIN_MS, 1
+        )
+
+    async def _run_inference(self, function, *args, **kwargs):
         """Run GPU-related work on the selected worker with its caller's context."""
         if self._inference_executor is None:
-            return await asyncio.to_thread(function, *args)
+            return await asyncio.to_thread(function, *args, **kwargs)
+        call = (lambda: function(*args, **kwargs)) if kwargs else None
+        if call is not None:
+            return await asyncio.get_running_loop().run_in_executor(
+                self._inference_executor, contextvars.copy_context().run, call
+            )
         return await asyncio.get_running_loop().run_in_executor(
             self._inference_executor, contextvars.copy_context().run, function, *args
         )
@@ -444,6 +632,7 @@ class HeadsetServer:
                     if self._scene_request is not None:
                         continue
                     prepared = time.perf_counter()
+                    self._update_auto_lead(result, cycle_started, prepared)
                     if frame_ids is not None:
                         rgb_bounds = timing.rgb_bounds()
                         transfer_started, transfer_finished = timing.transfer
@@ -810,7 +999,7 @@ def main(argv: list[str] | None = None) -> None:
         argv: Command-line arguments, defaulting to the process arguments.
     """
     selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    selector.add_argument("--headset-config", choices=HEADSET_PRESETS)
+    selector.add_argument("--headset-config")
     selector.add_argument("--session-config", type=Path)
     selected, _ = selector.parse_known_args(argv)
     session_data = (
@@ -819,14 +1008,20 @@ def main(argv: list[str] | None = None) -> None:
         else None
     )
     headset_defaults = dict((session_data or {}).get("headset", {}))
-    headset_preset = selected.headset_config or headset_defaults.pop("preset", None)
-    if headset_preset not in {None, *HEADSET_PRESETS}:
+    headset_preset = (
+        selected.headset_config
+        or headset_defaults.pop("preset", None)
+        or DEFAULT_HEADSET_PRESET
+    )
+    try:
+        preset_values = resolve_headset_preset(headset_preset)
+    except KeyError:
         selector.error(f"unknown headset preset: {headset_preset}")
     parser = argparse.ArgumentParser(
         description="Serve Cosmos3-H-Dreams to a headset browser over HTTPS/MJPEG.",
         epilog=(
             "Model options such as --checkpoint, --initial-frame, --domain-id, "
-            "and --fps match flashdreams-run cosmos3-h-dreams."
+            "--precision, and --fps match flashdreams-run cosmos3-h-dreams."
         ),
     )
     parser.add_argument(
@@ -837,80 +1032,89 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--cert", required="cert" not in headset_defaults)
     parser.add_argument("--key", required="key" not in headset_defaults)
-    parser.add_argument("--config", choices=COSMOS3_H_DREAMS_PRESETS)
-    parser.add_argument("--headset-config", choices=HEADSET_PRESETS)
-    parser.add_argument("--display-fps", type=int, default=30)
+    parser.add_argument(
+        "--config",
+        metavar="{" + ",".join(COSMOS3_H_DREAMS_PRESETS) + "}",
+        help="Model preset forwarded to Cosmos3-H-Dreams.",
+    )
+    parser.add_argument(
+        "--headset-config",
+        metavar="{" + ",".join(HEADSET_PRESETS) + "}",
+        help=f"Headset serving preset (default: {DEFAULT_HEADSET_PRESET}).",
+    )
+    parser.add_argument(
+        "--display-fps",
+        type=_parse_auto_int,
+        default="auto",
+        help="Target MJPEG playback rate in fps, or 'auto' to calibrate from GPU speed.",
+    )
     parser.add_argument("--print-actions", action="store_true")
     parser.add_argument(
-        "--deadline-pacing", action=argparse.BooleanOptionalAction, default=False,
-        help="Encode each JPEG ahead of its publication deadline",
-    )
-    parser.add_argument(
-        "--dedicated-inference-thread", action=argparse.BooleanOptionalAction, default=False,
-        help="Keep model initialization, inference and RGB conversion on one worker",
-    )
-    parser.add_argument(
-        "--generation-lead-ms", type=float, default=0.0,
-        help="Start generation this many milliseconds before the next MJPEG block is due "
-        "(requires overlapping deadline pacing, 0 disables)",
+        "--generation-lead-ms",
+        type=lambda value: _parse_auto_float(value, allow_zero=True),
+        default="auto",
+        help=(
+            "Start generation this many milliseconds before the next MJPEG block is due "
+            "(0 disables, 'auto' calibrates from GPU speed)."
+        ),
     )
     parser.add_argument(
         "--headset-input-fps",
-        type=float,
-        help="Acquire measured action windows at this rate, independently of model --fps",
-    )
-    parser.add_argument(
-        "--gpu-frame-conversion", action=argparse.BooleanOptionalAction, default=False,
-        help="Convert floating-point RGB to uint8 on CUDA before host transfer",
-    )
-    parser.add_argument(
-        "--overlap-playback",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Generate the next MJPEG block while playing the current block",
+        type=_parse_auto_float,
+        default="auto",
+        help=(
+            "Acquire measured action windows at this rate in Hz, or 'auto' to match "
+            "--display-fps (independently of model --fps)."
+        ),
     )
     headset_defaults.pop("preset", None)
-    parser.set_defaults(**HEADSET_PRESETS.get(headset_preset, {}))
+    parser.set_defaults(jaw_open=1.0, jaw_closed=-2.0)
+    parser.set_defaults(**preset_values)
     parser.set_defaults(**headset_defaults)
     network, model_args = parser.parse_known_args(argv)
+    if network.config is not None:
+        try:
+            resolve_model_preset(network.config)
+        except KeyError:
+            parser.error(f"unknown model preset: {network.config}")
     if not 1 <= network.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    if network.display_fps <= 0:
+    if network.display_fps is not None and network.display_fps <= 0:
         parser.error("--display-fps must be positive")
     if network.headset_input_fps is not None and (
         not math.isfinite(network.headset_input_fps) or network.headset_input_fps <= 0
     ):
         parser.error("--headset-input-fps must be finite and positive")
+    if network.generation_lead_ms is not None and (
+        not math.isfinite(network.generation_lead_ms) or network.generation_lead_ms < 0
+    ):
+        parser.error("--generation-lead-ms must be finite and nonnegative")
+    if not (
+        math.isfinite(network.jaw_closed)
+        and math.isfinite(network.jaw_open)
+        and network.jaw_closed < network.jaw_open
+    ):
+        parser.error("headset jaw values must be finite with jaw_closed < jaw_open")
     application = Cosmos3HDreamsApplication()
-    model_defaults = (
-        ["--config", network.config]
-        if network.config is not None
-        else []
-        if session_data is not None
-        else [
-            "--domain-id",
-            "25",
-            "--fps",
-            "10",
-            "--height",
-            "288",
-            "--width",
-            "512",
-        ]
-    )
+    model_defaults = ["--config", network.config] if network.config is not None else []
     application.init(["--headset", *model_defaults, *model_args])
     session = application.create_session()
     config = session.config
     profile_launch = session.profile_launch
-    input_fps = (
-        network.headset_input_fps if network.headset_input_fps is not None else config.fps
+    auto_input_fps = network.headset_input_fps is None
+    initial_input_fps: float | None = (
+        float(network.display_fps)
+        if auto_input_fps and network.display_fps is not None
+        else (None if auto_input_fps else float(network.headset_input_fps))
     )
-    frames = LatestHeadsetFrames(fps=input_fps)
+    frames = LatestHeadsetFrames(fps=initial_input_fps)
     manager: HeadsetServer
 
     def source_factory(**kwargs: Any) -> HeadsetActionSource:
         source = HeadsetActionSource(
             **kwargs,
+            jaw_open=float(network.jaw_open),
+            jaw_closed=float(network.jaw_closed),
             max_buffered_frames=config.chunk_size * 4 + 1,
             pivot_offsets={"left": _LEFT_GRIP_PIVOT_OFFSET_M},
             print_actions=network.print_actions,
@@ -925,23 +1129,30 @@ def main(argv: list[str] | None = None) -> None:
     session.profile_launch.update(profile_launch)
     session.profile_launch.update(
         headset=os.environ.get("COSMOS3_H_DREAMS_PROFILE_HEADSET"),
-        headset_preset=headset_preset, input_fps=input_fps,
-        publication_fps=network.display_fps, overlap_playback=network.overlap_playback,
-        gpu_frame_conversion=network.gpu_frame_conversion,
-        deadline_pacing=network.deadline_pacing,
-        dedicated_inference_thread=network.dedicated_inference_thread,
-        generation_lead_ms=network.generation_lead_ms,
+        headset_preset=headset_preset,
+        input_fps="auto" if initial_input_fps is None else initial_input_fps,
+        publication_fps="auto" if network.display_fps is None else network.display_fps,
+        overlap_playback=True,
+        gpu_frame_conversion=True,
+        deadline_pacing=True,
+        dedicated_inference_thread=True,
+        generation_lead_ms=(
+            "auto" if network.generation_lead_ms is None else network.generation_lead_ms
+        ),
+        jaw_open=float(network.jaw_open),
+        jaw_closed=float(network.jaw_closed),
     )
     try:
         manager = HeadsetServer(
             session=session,
             frames=frames,
             display_fps=network.display_fps,
-            overlap_playback=network.overlap_playback,
-            gpu_frame_conversion=network.gpu_frame_conversion,
-            deadline_pacing=network.deadline_pacing,
-            dedicated_inference_thread=network.dedicated_inference_thread,
+            overlap_playback=True,
+            gpu_frame_conversion=True,
+            deadline_pacing=True,
+            dedicated_inference_thread=True,
             generation_lead_ms=network.generation_lead_ms,
+            auto_input_fps=auto_input_fps,
             scenes=application.scenes,
             scene_labels=application.scene_labels,
         )
@@ -954,12 +1165,26 @@ def main(argv: list[str] | None = None) -> None:
         )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(network.cert, network.key)
+    input_desc = (
+        f"{initial_input_fps:g} Hz"
+        if initial_input_fps is not None
+        else "auto (= display_fps)"
+    )
+    display_desc = (
+        f"{network.display_fps} fps" if network.display_fps is not None else "auto"
+    )
+    lead_desc = (
+        f"{network.generation_lead_ms:g} ms"
+        if network.generation_lead_ms is not None
+        else "auto"
+    )
     print(
         f"[headset-mjpeg] action/model rate: {config.fps:g} Hz; "
-        f"acquisition: {'browser rate' if input_fps is None else str(input_fps) + ' Hz'}; "
+        f"acquisition: {input_desc}; "
         f"actions: recorded window; "
-        f"video presentation: {network.display_fps} fps; "
-        f"overlap playback: {network.overlap_playback}"
+        f"video presentation: {display_desc}; "
+        f"generation lead: {lead_desc}; "
+        f"overlap playback: True"
     )
     if network.host in {"127.0.0.1", "localhost", "::1"}:
         print(

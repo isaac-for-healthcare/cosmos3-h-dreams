@@ -126,27 +126,50 @@ def test_mjpeg_stream_does_not_load_webrtc_or_gpl_codecs() -> None:
 
 
 @pytest.mark.parametrize(
-    "headset_config, flags, input_fps, display_fps, overlap, model_fps",
+    "headset_config, flags, input_fps, display_fps, lead_ms, model_fps, auto_flags",
     [
-        ("headset-base", [], 30, 20, True, 10),
-        ("headset-30fps-lead265", [], 30, 30, True, 10),
+        ("headset-auto", [], None, None, None, 10, (True, True, True)),
+        ("headset-20fps", [], 30, 20, 0.0, 10, (False, False, False)),
+        ("headset-base", [], 30, 20, 0.0, 10, (False, False, False)),
+        ("headset-30fps", [], 30, 30, 265.0, 10, (False, False, False)),
+        ("headset-30fps-lead265", [], 30, 30, 265.0, 10, (False, False, False)),
         (
-            "headset-base",
+            "headset-20fps",
             [
                 "--headset-input-fps",
                 "15",
                 "--display-fps",
                 "10",
-                "--no-overlap-playback",
+                "--generation-lead-ms",
+                "120",
                 "--fps",
                 "12",
             ],
             15,
             10,
-            False,
+            120.0,
             12,
+            (False, False, False),
         ),
-        (None, [], 10, 30, True, 10),
+        (
+            None,
+            ["--display-fps", "40"],
+            40,
+            40,
+            None,
+            10,
+            (False, True, True),
+        ),
+        (
+            None,
+            ["--headset-input-fps", "30"],
+            30,
+            None,
+            None,
+            10,
+            (True, True, False),
+        ),
+        (None, [], None, None, None, 10, (True, True, True)),
     ],
 )
 def test_headset_preset_and_explicit_overrides(
@@ -156,8 +179,9 @@ def test_headset_preset_and_explicit_overrides(
     flags,
     input_fps,
     display_fps,
-    overlap,
+    lead_ms,
     model_fps,
+    auto_flags,
 ):
     frame = tmp_path / "frame.png"
     frame.touch()
@@ -167,7 +191,7 @@ def test_headset_preset_and_explicit_overrides(
         [
             "headset_server",
             "--config",
-            "wan-taehv-chunk2-2steps-fademem-compile",
+            "realtime-2step",
             "--cert",
             "cert.pem",
             "--key",
@@ -196,10 +220,17 @@ def test_headset_preset_and_explicit_overrides(
     server_module.main()
 
     (manager,) = managers
-    if headset_config == "headset-30fps-lead265":
-        assert manager.generation_lead_ms == 265
-        assert manager.deadline_pacing and manager.gpu_frame_conversion
-        assert manager.session.profile_launch["dedicated_inference_thread"]
+    auto_display, auto_lead, auto_input = auto_flags
+    assert (
+        manager._auto_display_fps,
+        manager._auto_generation_lead,
+        manager._auto_input_fps,
+    ) == auto_flags
+    if lead_ms is not None:
+        assert manager.generation_lead_ms == lead_ms
+    assert manager.deadline_pacing and manager.gpu_frame_conversion
+    assert manager.overlap_playback and manager._inference_executor is not None
+    assert manager.session.profile_launch["dedicated_inference_thread"]
     config = manager.session.config
     assert config.checkpoint == "/checkpoint"
     assert config.initial_frame == frame
@@ -209,13 +240,11 @@ def test_headset_preset_and_explicit_overrides(
     assert config.cache_mode == "fademem"
     assert config.fademem_merge_selection == "cosine"
     assert config.compile_denoise and config.cuda_graph_denoise
-    assert config.overlap_cache_update
+    assert config.overlap_cache_update and config.compile_cache_refresh
     assert not config.profile
-    assert manager.frames._period_ns == (
-        0 if input_fps is None else round(1e9 / input_fps)
-    )
-    assert manager.display_fps == display_fps
-    assert manager.overlap_playback is overlap
+    assert manager.frames._period_ns == (0 if input_fps is None else round(1e9 / input_fps))
+    if display_fps is not None:
+        assert manager.display_fps == display_fps
     assert HeadsetServer(
         session=manager.session, frames=manager.frames
     ).overlap_playback
@@ -500,6 +529,8 @@ def test_mjpeg_profile_measures_cycle_and_block_boundary(monkeypatch, capsys) ->
         frames=LatestHeadsetFrames(fps=10),
         display_fps=20,
         overlap_playback=False,
+        deadline_pacing=False,
+        dedicated_inference_thread=False,
     )
 
     async def check():
@@ -562,6 +593,7 @@ def test_mjpeg_overlap_is_bounded_and_preserves_frame_order(monkeypatch, overlap
             frames=LatestHeadsetFrames(fps=10),
             display_fps=1000,
             overlap_playback=overlap,
+            dedicated_inference_thread=False,
         )
         manager.socket = object()
         manager.track = server_module.MjpegFrames()
@@ -642,6 +674,7 @@ def test_mjpeg_overlap_discards_stale_playback(monkeypatch, transition):
             frames=LatestHeadsetFrames(fps=10),
             display_fps=1000,
             overlap_playback=True,
+            dedicated_inference_thread=False,
         )
         manager.socket = object()
         track = server_module.MjpegFrames()

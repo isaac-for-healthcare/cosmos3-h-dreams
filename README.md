@@ -37,10 +37,12 @@ Place your checkpoint at `data_local/checkpoints/model.safetensors` and scene PN
 that file if your assets live elsewhere.
 
 For FP8 or NVFP4 inference, download both the original BF16 checkpoint and the
-matching quantized weight overlay. Pass the BF16 file through `--checkpoint`
-and the overlay directory through `--fp8-weights` or `--nvfp4-weights`.
-Mixed FP8/NVFP4 inference requires the BF16 checkpoint and both overlays.
-Use assets matching your two-step or four-step model. See the
+matching quantized weight overlay. Pass the BF16 file through `--checkpoint`,
+select `--precision fp8`, `--precision nvfp4`, or `--precision hybrid` (or one
+of the `realtime-4step-{fp8,hybrid,nvfp4}` presets, or the bundled
+[4-step hybrid session config](cosmos3_h_dreams/configs/real_time_4steps_first12fp8.yaml)),
+and supply the matching overlay directory through `--fp8-weights` and/or
+`--nvfp4-weights`. Use assets matching your two-step or four-step model. See the
 [weight overlay requirements](cosmos3_h_dreams/README.md#weight-overlay-requirements)
 for how these files are loaded.
 
@@ -69,8 +71,8 @@ warning, and select **Enter VR**. Wait for model loading and compilation, then
 track both controllers, release the triggers, and hold still for calibration.
 Open `https://<server-LAN-IP>:8443/viewer` on a PC to watch the same simulation.
 
-The example uses two denoising steps, TAEHV decoding, compiled FadeMem caching,
-and HTTPS/MJPEG video.
+The example uses two denoising steps with BF16 precision, TAEHV decoding, compiled FadeMem caching,
+and HTTPS/MJPEG video with automatic frame-rate and generation-lead calibration (`headset-auto`).
 Initial compilation takes longer than subsequent generation.
 
 For recorded actions and MP4 output, see [offline replay](cosmos3_h_dreams/README.md#offline-replay).

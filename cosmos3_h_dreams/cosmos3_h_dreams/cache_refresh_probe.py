@@ -23,10 +23,17 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from cosmos3_h_dreams.config import COSMOS3_H_DREAMS_PRESETS, Cosmos3HDreamsConfig
-from cosmos3_h_dreams._runtime._hand_kv_session import ATTENTION_VARIANTS
-from cosmos3_h_dreams._runtime._weight_overlay import mlp_precision
+from cosmos3_h_dreams.config import (
+    COSMOS3_H_DREAMS_PRESETS,
+    PRECISIONS,
+    Cosmos3HDreamsConfig,
+)
+from cosmos3_h_dreams._runtime._hand_kv_session import (
+    ATTENTION_VARIANTS,
+    validate_cache_options,
+)
 from cosmos3_h_dreams.headset_server import MjpegFrames
+from cosmos3_h_dreams.model import Cosmos3HDreamsModel
 from cosmos3_h_dreams.session import Cosmos3HDreamsSession
 from flashdreams.demo import CanonicalInputWindow
 from flashdreams.infra.time import TimeWindow
@@ -38,6 +45,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("eager", "compiled"), required=True)
     parser.add_argument("--attention-variant", choices=ATTENTION_VARIANTS, default="default")
     parser.add_argument("--reuse-cache-rope", action="store_true")
+    parser.add_argument("--precision", choices=PRECISIONS, default="bf16")
     parser.add_argument("--fp8-mlp-layers", type=int, metavar="N")
     parser.add_argument("--fp8-weights", type=Path)
     parser.add_argument("--nvfp4-weights", type=Path)
@@ -47,12 +55,10 @@ def main() -> None:
     parser.add_argument("--reference-quality", type=Path,
                         help="Optional same-mode JSON containing frame_sha256.")
     args = parser.parse_args()
-    try:
-        mlp_precision(args.fp8_weights, args.nvfp4_weights, args.fp8_mlp_layers)
-    except ValueError as error:
-        parser.error(str(error))
     if args.frames < 320 or args.frames % 8:
         parser.error("--frames must be a multiple of eight and at least 320")
+    if args.precision == "bf16" and (args.fp8_weights is not None or args.nvfp4_weights is not None):
+        parser.error("--fp8-weights/--nvfp4-weights require --precision fp8, nvfp4, or hybrid")
     if not torch.cuda.is_available():
         parser.error("This manual probe requires CUDA")
     args.output.mkdir(parents=True, exist_ok=False)
@@ -64,20 +70,53 @@ def main() -> None:
     np.save(args.output / "actions.npy", trajectory[indices])
     np.save(args.output / "static-actions.npy", np.repeat(trajectory[:1], 64, axis=0))
     config = Cosmos3HDreamsConfig(**{
-        **COSMOS3_H_DREAMS_PRESETS["wan-taehv-chunk2-fademem-compile"],
+        **COSMOS3_H_DREAMS_PRESETS["realtime-4step"],
         "checkpoint": args.checkpoint, "seed": args.seed,
         "initial_frame": Path("assets/example_data/scenes/example_frame.png"),
         "actions": args.output / "actions.npy",
-        "reuse_cache_rope": args.reuse_cache_rope,
         "attention_variant": args.attention_variant,
+        "precision": args.precision,
         "fp8_mlp_layers": args.fp8_mlp_layers,
         "fp8_weights": args.fp8_weights, "nvfp4_weights": args.nvfp4_weights,
-        "compile_cache_refresh": args.mode == "compiled", "profile": False,
+        "profile": False,
     })
-    session = Cosmos3HDreamsSession(config=config)
+    compiled_refresh = args.mode == "compiled"
+    validate_cache_options(
+        cache_mode=config.cache_mode,
+        fademem_slots=config.fademem_slots,
+        fademem_beta=config.fademem_beta,
+        fademem_merge_selection=config.fademem_merge_selection,
+        window_frames=config.window_frames,
+        overlap_cache_update=config.overlap_cache_update,
+        group_fademem_cache=config.group_fademem_cache,
+        reuse_cache_rope=args.reuse_cache_rope,
+        compile_cache_refresh=compiled_refresh,
+        attention_variant=args.attention_variant,
+        compile_denoise=config.compile_denoise,
+        device=config.device,
+    )
+    session = Cosmos3HDreamsSession(
+        config=config,
+        model_factory=lambda **kwargs: Cosmos3HDreamsModel(
+            **{
+                **kwargs,
+                "compile_cache_refresh": compiled_refresh,
+                "reuse_cache_rope": args.reuse_cache_rope,
+                "attention_variant": args.attention_variant,
+            }
+        ),
+    )
     converter = MjpegFrames()
+    report_config = {
+        **dataclasses.asdict(config),
+        "compile_cache_refresh": compiled_refresh,
+        "reuse_cache_rope": args.reuse_cache_rope,
+        "attention_variant": args.attention_variant,
+        "fp8_attention_qo": config.fp8_attention_qo,
+        "active_fp8_mlp_layers": config.active_fp8_mlp_layers,
+    }
     report = dict(
-        completed=False, mode=args.mode, config=dataclasses.asdict(config),
+        completed=False, mode=args.mode, config=report_config,
         command=sys.argv, source_commit=subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True).strip(),
         python=platform.python_version(), torch=torch.__version__,
@@ -106,7 +145,7 @@ def main() -> None:
         _, rollout = session._require_runtime()
         compiled_calls = 0
         compiled_layer = rollout._compiled_refresh_layer
-        assert (compiled_layer is not None) == config.compile_cache_refresh
+        assert (compiled_layer is not None) == compiled_refresh
 
         def counted_layer(*a, **kw):
             nonlocal compiled_calls
@@ -137,7 +176,7 @@ def main() -> None:
         report.update(frame_sha256=frame_hashes, frames=len(frame_hashes), all_finite=True,
                       quality_compiled_layer_calls=compiled_calls - before_calls)
         expected_calls = ((args.frames // 8 - 6) * len(rollout._layer_list())
-                          if config.compile_cache_refresh else 0)
+                          if compiled_refresh else 0)
         assert report["quality_compiled_layer_calls"] == expected_calls
         session.reset()
         _, frames = step()

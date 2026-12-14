@@ -3,11 +3,16 @@
 
 # Paths are relative to the launch directory. Model weights and timing are shared across scenes.
 runtime:
-  preset: wan-taehv-chunk2-fademem-compile
-  checkpoint: data_local/checkpoints/model_4step.pt
+  preset: realtime-4step
+  checkpoint: data_local/checkpoints/c3-h-d_4-step_model_bf16.safetensors
+  # For quantized inference, select precision: fp8, hybrid, or nvfp4 (or use a
+  # realtime-4step-{fp8,hybrid,nvfp4} preset) and provide the matching overlay(s):
+  # precision: hybrid
+  # fp8_weights: data_local/checkpoints/fp8-v1
+  # nvfp4_weights: data_local/checkpoints/nvfp4-v1
 
 headset:
-  preset: headset-base
+  preset: headset-auto
   cert: cert.pem
   key: key.pem
   # Pass --cert and --key at launch, or put paths to them here.

@@ -48,6 +48,7 @@ class _Rollout:
 
     def step(self, actions: torch.Tensor, *, profile: bool = False):
         del profile
+        assert actions.shape[1] == 64
         self.rows.append(int(actions.shape[0]))
         return [torch.zeros((1, 1, 1, 1))]
 
@@ -91,6 +92,9 @@ def test_session_consumes_full_and_partial_action_chunks(
             domain_id=7,
             prompt="A robot folds a towel.",
             device="cpu",
+            chunk_size=4,
+            cache_mode="cat",
+            compile_denoise=False,
         ),
         model_factory=lambda **_kwargs: _Model(rollout),
     )
@@ -155,6 +159,9 @@ def test_profile_prints_first_and_steady_summary(
             prompt="A robot folds a towel.",
             device=device,
             profile=True,
+            chunk_size=4,
+            cache_mode="cat",
+            compile_denoise=False,
             window_frames=4,
         ),
         model_factory=lambda **_kwargs: _Model(rollout),
@@ -242,7 +249,7 @@ def test_vram_average_weights_elapsed_time_and_restarts(tmp_path, monkeypatch) -
 
 
 @pytest.mark.parametrize("cache_mode", ["block", "fademem"])
-@pytest.mark.parametrize("denoise_steps, capture_steps", [(1, 4), (2, 2), (4, 1)])
+@pytest.mark.parametrize("denoise_steps, capture_steps", [(2, 2), (4, 1)])
 def test_session_forwards_optimization_flags(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -254,7 +261,11 @@ def test_session_forwards_optimization_flags(
     actions = tmp_path / "actions.npy"
     Image.new("RGB", (2, 2)).save(frame)
     np.save(actions, np.zeros((16, 28), dtype=np.float32))
-    scene = SimpleNamespace(fps=15.0, replay_actions=torch.zeros((16, 64)))
+    fp8_dir = tmp_path / "fp8"
+    nvfp4_dir = tmp_path / "nvfp4"
+    fp8_dir.mkdir()
+    nvfp4_dir.mkdir()
+    scene = SimpleNamespace(fps=10.0, replay_actions=torch.zeros((16, 64)))
     monkeypatch.setattr(session_module, "prepare_scene", lambda *_args: scene)
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args: None)
@@ -270,23 +281,17 @@ def test_session_forwards_optimization_flags(
             initial_frame=frame,
             actions=actions,
             prompt="A robot folds a towel.",
-            device="cuda:0" if cache_mode == "fademem" else "cpu",
+            device="cuda:0",
             cache_mode=cache_mode,
             fademem_slots=9,
             fademem_beta=0.4,
             fademem_merge_selection="cosine",
-            overlap_cache_update=True,
-            compile_cache_refresh=cache_mode == "fademem",
             attention_variant="refresh-split" if cache_mode == "fademem" else "default",
-            reuse_cache_rope=cache_mode == "fademem",
-            fp8_attention_qo=cache_mode == "fademem",
+            precision="hybrid" if cache_mode == "fademem" else "bf16",
             fp8_mlp_layers=12 if cache_mode == "fademem" else None,
-            nvfp4_weights=(tmp_path / "nvfp4") if cache_mode == "fademem" else None,
-            fp8_weights=(tmp_path / "fp8") if cache_mode == "fademem" else None,
+            nvfp4_weights=nvfp4_dir if cache_mode == "fademem" else None,
+            fp8_weights=fp8_dir if cache_mode == "fademem" else None,
             compile_denoise=True,
-            compile_denoise_mode="default",
-            cuda_graph_denoise=True,
-            cuda_graph_warmup_iters=3,
             denoise_steps=denoise_steps,
         ),
         model_factory=model_factory,
@@ -304,25 +309,27 @@ def test_session_forwards_optimization_flags(
     session.init()
     assert session.model_status == "Model compiled"
 
-    for name in (
-        "cache_mode",
-        "fademem_slots",
-        "fademem_beta",
-        "fademem_merge_selection",
-        "overlap_cache_update",
-        "compile_cache_refresh",
-        "attention_variant",
-        "reuse_cache_rope",
-        "fp8_attention_qo",
-        "fp8_mlp_layers",
-        "fp8_weights",
-        "nvfp4_weights",
-        "compile_denoise",
-        "compile_denoise_mode",
-        "cuda_graph_denoise",
-        "cuda_graph_warmup_iters",
-    ):
-        assert model_kwargs[name] == getattr(session.config, name)
+    expected_pairs = {
+        "cache_mode": session.config.cache_mode,
+        "fademem_slots": session.config.fademem_slots,
+        "fademem_beta": session.config.fademem_beta,
+        "fademem_merge_selection": session.config.fademem_merge_selection,
+        "overlap_cache_update": session.config.overlap_cache_update,
+        "group_fademem_cache": session.config.group_fademem_cache,
+        "compile_cache_refresh": session.config.compile_cache_refresh,
+        "attention_variant": session.config.effective_attention_variant,
+        "reuse_cache_rope": session.config.reuse_cache_rope,
+        "fp8_attention_qo": session.config.fp8_attention_qo,
+        "fp8_mlp_layers": session.config.active_fp8_mlp_layers,
+        "fp8_weights": session.config.active_fp8_weights,
+        "nvfp4_weights": session.config.active_nvfp4_weights,
+        "compile_denoise": session.config.compile_denoise,
+        "compile_denoise_mode": session.config.compile_denoise_mode,
+        "cuda_graph_denoise": session.config.cuda_graph_denoise,
+        "cuda_graph_warmup_iters": session.config.cuda_graph_warmup_iters,
+    }
+    for name, expected in expected_pairs.items():
+        assert model_kwargs[name] == expected
 
 
 @pytest.mark.parametrize("capture_fill", [False, True])
@@ -354,17 +361,16 @@ def test_warmup_retries_short_fill_before_reporting_compiled(
         "prepare_scene",
         lambda *_args: SimpleNamespace(replay_actions=torch.zeros((16, 64))),
     )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args: None)
     session = Cosmos3HDreamsSession(
         config=Cosmos3HDreamsConfig(
             checkpoint="/checkpoint",
             initial_frame=frame,
             actions=actions,
-            device="cpu",
+            device="cuda:0",
             cache_mode="fademem",
             prompt="A surgical scene.",
             compile_denoise=True,
-            cuda_graph_denoise=True,
-            cuda_graph_warmup_iters=2,
             denoise_steps=2,
         ),
         model_factory=lambda **_kwargs: _Model(rollout),
@@ -414,6 +420,59 @@ def test_cosmos_model_forwards_fademem_selection_to_rollout(monkeypatch):
     assert "fademem_position_mode" not in vars(rollout)
 
 
+def test_measure_steady_chunk_s_fills_measures_and_resets_session(tmp_path, monkeypatch):
+    frame = tmp_path / "frame.png"
+    frame.touch()
+    actions = tmp_path / "actions.npy"
+    np.save(actions, np.zeros((16, 28), dtype=np.float32))
+    rollout = _Rollout()
+    events: list[str] = []
+
+    class _TrackingModel(_Model):
+        def new_session(self, scene):
+            events.append("new_session")
+            return super().new_session(scene)
+
+        def release_session(self, scene, current):
+            events.append("release_session")
+            super().release_session(scene, current)
+
+        def decode_tensor(self, latent: torch.Tensor) -> torch.Tensor:
+            events.append("decode")
+            return super().decode_tensor(latent)
+
+    monkeypatch.setattr(
+        session_module,
+        "prepare_scene",
+        lambda *_args: SimpleNamespace(replay_actions=torch.zeros((16, 64))),
+    )
+    session = Cosmos3HDreamsSession(
+        config=Cosmos3HDreamsConfig(
+            checkpoint="/checkpoint",
+            initial_frame=frame,
+            actions=actions,
+            device="cpu",
+            chunk_size=2,
+            cache_mode="fademem",
+            fademem_slots=7,
+            compile_denoise=False,
+        ),
+        model_factory=lambda **_kwargs: _TrackingModel(rollout),
+    )
+    session.init()
+    assert session.model_status == "Model ready"
+    events.clear()
+
+    measured = session.measure_steady_chunk_s(sample_chunks=3)
+    assert measured > 0
+    # fademem_slots=7, chunk_size=2 -> 3 fill steps + 3 sample chunks = 6 steps.
+    assert len(rollout.rows) == 6
+    assert all(r == 8 for r in rollout.rows)
+    assert events.count("decode") == 6
+    assert events[-2:] == ["release_session", "new_session"]
+    assert session.model_status == "Model ready"
+
+
 def test_scene_switch_warms_new_rollout_before_reporting_ready(tmp_path, monkeypatch):
     from dataclasses import replace
 
@@ -442,8 +501,6 @@ def test_scene_switch_warms_new_rollout_before_reporting_ready(tmp_path, monkeyp
         actions=actions,
         cache_mode="block",
         compile_denoise=True,
-        cuda_graph_denoise=True,
-        compile_denoise_mode="default",
     )
     session = Cosmos3HDreamsSession(
         config=config, model_factory=lambda **_: Model(_Rollout())
