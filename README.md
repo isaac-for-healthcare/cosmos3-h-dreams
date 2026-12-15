@@ -73,7 +73,7 @@ Open `https://<server-LAN-IP>:8443/viewer` on a PC to watch the same simulation.
 
 The example uses two denoising steps with BF16 precision, TAEHV decoding, compiled FadeMem caching,
 and HTTPS/MJPEG video with automatic frame-rate and generation-lead calibration (`headset-auto`).
-Initial compilation takes longer than subsequent generation.
+Initial compilation takes longer than subsequent generation. If you want to use different precision, you can change the preset and add `--fp8-weights` and/or `--nvfp4-weights` to the command. See [Inference presets](cosmos3_h_dreams/README.md#inference-presets) for a list of available configurations.
 
 For recorded actions and MP4 output, see [offline replay](cosmos3_h_dreams/README.md#offline-replay).
 
