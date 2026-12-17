@@ -85,7 +85,7 @@ For recorded actions and MP4 output, see [offline replay](cosmos3_h_dreams/READM
 We tested on RTX Pro 6000 and DGX Spark:
 
 | GPU | Resolution (W x H) | Diffusion steps | Quantization | Inference FPS |
-|---|---|---:|---:|---:|
+|---|:---:|:---:|:---:|:---:|
 | RTX PRO 6000 Blackwell Workstation Edition | 832 x 480 | 4 | BF16 | 33.3 |
 | RTX PRO 6000 Blackwell Workstation Edition | 832 x 480 | 4 | FP8 | 39.6 |
 | RTX PRO 6000 Blackwell Workstation Edition | 832 x 480 | 4 | Hybrid (FP8 + NVFP4) | 44.4 |
