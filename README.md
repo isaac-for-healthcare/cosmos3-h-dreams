@@ -29,6 +29,8 @@ and a compatible NVIDIA GPU environment available:
 uv sync --package flashdreams-cosmos3-h-dreams --locked
 ```
 
+
+
 ### 2. Prepare the session
 
 Place your checkpoint at `data_local/checkpoints/model.safetensors` and scene PNGs under
@@ -55,6 +57,8 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   -subj "/CN=headset" -addext "subjectAltName=IP:<server-LAN-IP>"
 ```
 
+
+
 ### 3. Start the simulation
 
 ```bash
@@ -77,12 +81,28 @@ Initial compilation takes longer than subsequent generation. If you want to use 
 
 For recorded actions and MP4 output, see [offline replay](cosmos3_h_dreams/README.md#offline-replay).
 
+## Performance
+We tested on RTX Pro 6000 and DGX Spark:
+
+| GPU | Resolution (W x H) | Diffusion steps | Quantization | Inference FPS |
+|---|---|---:|---:|---:|
+| RTX PRO 6000 Blackwell Workstation Edition | 832 x 480 | 4 | BF16 | 33.3 |
+| RTX PRO 6000 Blackwell Workstation Edition | 832 x 480 | 4 | FP8 | 39.6 |
+| RTX PRO 6000 Blackwell Workstation Edition | 832 x 480 | 4 | Hybrid (FP8 + NVFP4) | 44.4 |
+| RTX PRO 6000 Blackwell Workstation Edition | 832 x 480 | 4 | NVFP4 | 48.9 |
+| RTX PRO 6000 Blackwell Workstation Edition | 832 x 480 | 2 | BF16 |  55.9 |
+| DGX Spark | 512 x 288 | 2 | BF16 | 19.3 |
+| DGX Spark | 512 x 288 | 2 | FP8 | 35.5 |
+| DGX Spark | 512 x 288 | 2 | Hybrid (FP8 + NVFP4) | 40.4 |
+| DGX Spark | 512 x 288 | 2 | NVFP4 | 43.7 |
+
+Note: On DGX Spark, the model was served at a reduced 512 x 288 resolution; the native operating resolution is 832 x 480.
+
+
 ## Documentation
 
-- [Setup and usage](cosmos3_h_dreams/README.md): assets, replay, headset controls,
-  session configuration, transport, and performance options.
-- [Inference presets](cosmos3_h_dreams/README.md#inference-presets): decoder,
-  chunk size, denoising, and cache choices.
+- [Setup and usage](cosmos3_h_dreams/README.md): assets, replay, headset controls, session configuration, transport, and performance options.
+- [Inference presets](cosmos3_h_dreams/README.md#inference-presets): decoder, chunk size, denoising, and cache choices.
 - [Contributing](CONTRIBUTING.md): development setup and tests.
 - [Development and packaging](DEV.md): versions and local distribution builds.
 
@@ -106,11 +126,13 @@ use and throughput depend on resolution, chunk size, cache, and decoder settings
 
 ## Resources
 
-- [Cosmos3-H-Dreams HF](https://huggingface.co/nvidia/Cosmos3-H-Dreams): model repository for the previous version.
+- [Cosmos3-H-Dreams HF](https://huggingface.co/nvidia/Cosmos3-H-Dreams): model repository.
 - [Cosmos3-H-Embodied-Nano](https://github.com/NVIDIA-Medtech/Cosmos3-H-Embodied-Nano): Base model for Cosmos3-H-Dreams.
 - [FlashDreams](https://github.com/NVIDIA/flashdreams): Underlying inference and serving framework.
 - [Open-H-Dataset](https://huggingface.co/datasets/nvidia/PhysicalAI-Robotics-Open-H-Embodiment): Multi-embodiment surgical dataset used for training.
 - [NVIDIA Cosmos Platform](https://www.nvidia.com/en-us/ai/cosmos/): Product website.
+
+
 
 ## Acknowledgments
 
@@ -133,6 +155,7 @@ NVIDIA copyright; its copy is included for the package build at
 Downloaded model assets retain their own license terms.
 
 ## Security limitations
+
 **Security limitation:** The headset server has no client authentication or
 endpoint access control. The LAN command in [3. Start the simulation](README.md#3-start-the-simulation) allows any client that can reach
 the server to view video and scene images, inject controller input, change scenes,
@@ -168,7 +191,7 @@ Third-party model and tokenizer materials may also be retrieved on first use:
 
 - [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B/blob/main/Wan2.2_VAE.pth).
 - [TAEHV decoder](https://github.com/madebyollin/taehv), including the
-  [taew2_2.pth mirror](https://huggingface.co/lightx2v/Autoencoders/blob/main/taew2_2.pth).
+[taew2_2.pth mirror](https://huggingface.co/lightx2v/Autoencoders/blob/main/taew2_2.pth).
 - [Qwen3-VL-8B-Instruct tokenizer](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct).
 
 Model weights and tokenizer assets are supplied separately from this source

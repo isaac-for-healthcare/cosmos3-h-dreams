@@ -84,9 +84,9 @@ def preflight(device: str) -> None:
     """Fail before checkpoint loading when the tested SM120 path is unavailable."""
     if not device.startswith("cuda") or not torch.cuda.is_available():
         raise ValueError("NVFP4 requires CUDA")
-    if torch.cuda.get_device_capability(device) != (12, 0):
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         raise ValueError(
-            "This experimental NVFP4 implementation requires Blackwell SM120"
+            "This experimental NVFP4 implementation requires Blackwell SM120 or SM121"
         )
     try:
         from cosmos3_h_dreams._runtime._nvfp4_kernels import mm, quantize
