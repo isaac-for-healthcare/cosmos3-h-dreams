@@ -155,7 +155,6 @@ NVIDIA copyright; its copy is included for the package build at
 Downloaded model assets retain their own license terms.
 
 ## Security limitations
-
 **Security limitation:** The headset server has no client authentication or
 endpoint access control. The LAN command in [3. Start the simulation](README.md#3-start-the-simulation) allows any client that can reach
 the server to view video and scene images, inject controller input, change scenes,
@@ -191,7 +190,7 @@ Third-party model and tokenizer materials may also be retrieved on first use:
 
 - [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B/blob/main/Wan2.2_VAE.pth).
 - [TAEHV decoder](https://github.com/madebyollin/taehv), including the
-[taew2_2.pth mirror](https://huggingface.co/lightx2v/Autoencoders/blob/main/taew2_2.pth).
+  [taew2_2.pth mirror](https://huggingface.co/lightx2v/Autoencoders/blob/main/taew2_2.pth).
 - [Qwen3-VL-8B-Instruct tokenizer](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct).
 
 Model weights and tokenizer assets are supplied separately from this source

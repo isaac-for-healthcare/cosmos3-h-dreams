@@ -102,6 +102,8 @@ FPS changes temporal conditioning.
 
 We recommend using the 4-step checkpoint (`c3-h-d_4-step_model_bf16.safetensors`) with `realtime-4step` (or its quantized variants), and the 2-step checkpoint (`c3-h-d_2-step_model_bf16.safetensors`) with `realtime-2step`. Mixing them may result in suboptimal visual quality.
 
+We recommend using the 4-step checkpoint (`c3-h-d_4-step_model_bf16.safetensors`) with the `wan-taehv-chunk2-fademem-compile` preset, and the 2-step checkpoint (`c3-h-d_2-step_model_bf16.safetensors`) with the `wan-taehv-chunk2-2steps-fademem-compile` preset. Mixing them may result in suboptimal visual quality.
+
 ## Offline replay
 
 ```bash
