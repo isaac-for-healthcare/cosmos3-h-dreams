@@ -25,13 +25,16 @@ from pathlib import Path
 from flashdreams.demo import IFlashDreamsApplication
 from flashdreams.runtime import CanonicalInputSchema
 
-from cosmos3_h_dreams._runtime._compile_modes import COMPILE_DENOISE_MODES
+from cosmos3_h_dreams._runtime._hand_kv_session import DENOISE_STEPS
 
 from .config import (
-    COSMOS_H_DOMAIN_ID,
     COSMOS3_H_DREAMS_PRESETS,
+    DEFAULT_DOMAIN_ID,
+    DEFAULT_PRESET,
     DEFAULT_PROMPT,
+    PRECISIONS,
     Cosmos3HDreamsConfig,
+    resolve_model_preset,
 )
 from .session import Cosmos3HDreamsSession
 from .session_config import SCENE_FIELDS, load_session_config
@@ -58,8 +61,11 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
     def init(self, commandline_args: Sequence[str]) -> None:
         """Parse and validate model inputs without loading the checkpoint."""
         selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        selector.add_argument("--config", choices=COSMOS3_H_DREAMS_PRESETS)
+        selector.add_argument("--config")
         selector.add_argument("--session-config", type=Path)
+        selector.add_argument("--precision")
+        selector.add_argument("--fp8-weights", type=Path)
+        selector.add_argument("--nvfp4-weights", type=Path)
         selected, _ = selector.parse_known_args(list(commandline_args))
 
         session_data = (
@@ -67,108 +73,88 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             if selected.session_config is not None
             else None
         )
-        preset_name = selected.config or (session_data or {}).get("runtime", {}).get(
-            "preset"
+        preset_name = (
+            selected.config
+            or (session_data or {}).get("runtime", {}).get("preset")
+            or DEFAULT_PRESET
         )
         parser = argparse.ArgumentParser(prog="flashdreams-run cosmos3-h-dreams")
         parser.add_argument("--session-config", type=Path)
-        parser.add_argument("--config", choices=COSMOS3_H_DREAMS_PRESETS)
+        parser.add_argument(
+            "--config",
+            metavar="{" + ",".join(COSMOS3_H_DREAMS_PRESETS) + "}",
+            help=f"Model preset (default: {DEFAULT_PRESET}).",
+        )
         parser.add_argument("--checkpoint")
         parser.add_argument("--initial-frame", type=Path)
         input_group = parser.add_mutually_exclusive_group(required=True)
         input_group.add_argument("--actions", type=Path)
         input_group.add_argument("--headset", action="store_true")
-        parser.add_argument("--domain-id", default=COSMOS_H_DOMAIN_ID, type=int)
+        parser.add_argument("--domain-id", default=DEFAULT_DOMAIN_ID, type=int)
         parser.add_argument("--prompt", default=DEFAULT_PROMPT)
         parser.add_argument("--normalizer", type=Path)
-        parser.add_argument("--headset-transport", choices=("webxr",), default="webxr")
-        parser.add_argument("--headset-relay-url")
-        parser.add_argument("--headset-port", type=int, default=8444)
-        parser.add_argument(
-            "--headset-startup-timeout",
-            dest="headset_startup_timeout_s",
-            metavar="HEADSET_STARTUP_TIMEOUT",
-            type=float,
-            default=300.0,
-        )
-        parser.add_argument(
-            "--headset-manual-xr", action=argparse.BooleanOptionalAction, default=False
-        )
-        parser.add_argument("--headset-jaw-open", type=float, default=1.0)
-        parser.add_argument("--headset-jaw-closed", type=float, default=-2.0)
-        parser.add_argument("--credential-path")
         parser.add_argument("--device", default="cuda:0")
         parser.add_argument(
             "--fps",
             type=float,
-            default=15.0,
+            default=10.0,
             help="Action and generated-video frame rate used for temporal mRoPE.",
         )
-        parser.add_argument("--height", type=int, default=368)
-        parser.add_argument("--width", type=int, default=640)
+        parser.add_argument("--height", type=int, default=480)
+        parser.add_argument("--width", type=int, default=832)
         parser.add_argument("--seed", type=int, default=0)
-        parser.add_argument("--chunk-size", type=int, default=4)
-        parser.add_argument("--denoise-steps", type=int, default=4)
-        parser.add_argument("--encoder", choices=("wan",), default="wan")
+        parser.add_argument("--chunk-size", type=int, default=2)
+        parser.add_argument("--denoise-steps", type=int, choices=DENOISE_STEPS, default=4)
         parser.add_argument(
-            "--decoder", choices=("wan", "taehv", "taehv2super"), default="wan"
+            "--decoder", choices=("wan", "taehv", "taehv2super"), default="taehv"
         )
         parser.add_argument("--window-frames", type=int, default=12)
         parser.add_argument(
-            "--fademem-slots",
+            "--precision",
+            choices=PRECISIONS,
+            default="bf16",
+            help="Generator precision mode: bf16, fp8, nvfp4, or hybrid (default: bf16).",
+        )
+        parser.add_argument(
+            "--fp8-mlp-layers",
             type=int,
-            default=12,
-            help="Historical latent-frame entries, including frame zero",
+            default=None,
+            metavar="N",
+            help="Leading FP8 generator MLPs (0–36) when --precision hybrid is active (default: 12).",
         )
         parser.add_argument(
-            "--fademem-merge-selection",
-            choices=("age", "cosine"),
-            default="age",
-            help="Rank adjacent merge pairs by age gap or clean-latent cosine similarity",
+            "--fp8-weights",
+            type=Path,
+            default=None,
+            help="Generator-MLP FP8 overlay directory (required for --precision fp8|hybrid).",
         )
         parser.add_argument(
-            "--fademem-beta",
-            type=float,
-            default=0.3,
-            help="Distance exponent in (0, 1]",
+            "--nvfp4-weights",
+            type=Path,
+            default=None,
+            help="SM120 NVFP4 overlay directory (required for --precision nvfp4|hybrid).",
         )
         parser.add_argument(
-            "--cache-mode", choices=("cat", "block", "fademem"), default="cat"
-        )
-        parser.add_argument(
-            "--overlap-cache-update",
+            "--compile-denoise",
             action=argparse.BooleanOptionalAction,
-            default=False,
+            default=True,
+            help="Compile denoising and FadeMem refresh with torch.compile (default: on).",
         )
-        parser.add_argument(
-            "--compile-denoise", action=argparse.BooleanOptionalAction, default=False
-        )
-        parser.add_argument(
-            "--compile-denoise-mode",
-            choices=COMPILE_DENOISE_MODES,
-            default="max-autotune-no-cudagraphs",
-        )
-        parser.add_argument(
-            "--cuda-graph-denoise", action=argparse.BooleanOptionalAction, default=False
-        )
-        parser.add_argument("--cuda-graph-warmup-iters", type=int, default=2)
         parser.add_argument(
             "--profile",
             action=argparse.BooleanOptionalAction,
             default=False,
-            help="Report stage timings, KV-cache memory, and whole-run peak/average CUDA allocator VRAM.",
+            help="Record model timing, VRAM, and headset XR draw submission when serving.",
         )
-        if preset_name is not None:
-            if preset_name not in COSMOS3_H_DREAMS_PRESETS:
-                parser.error(f"unknown model preset: {preset_name}")
-            preset = COSMOS3_H_DREAMS_PRESETS[preset_name]
-            allowed = {field.name for field in fields(Cosmos3HDreamsConfig)} - {
-                "actions"
-            }
-            unknown = preset.keys() - allowed
-            if unknown:
-                parser.error(f"unknown config options: {', '.join(sorted(unknown))}")
-            parser.set_defaults(**preset)
+        try:
+            preset = resolve_model_preset(preset_name)
+        except KeyError:
+            parser.error(f"unknown model preset: {preset_name}")
+        allowed = {field.name for field in fields(Cosmos3HDreamsConfig)} - {"actions"}
+        unknown = preset.keys() - allowed
+        if unknown:
+            parser.error(f"unknown config options: {', '.join(sorted(unknown))}")
+        parser.set_defaults(**preset)
         if session_data is not None:
             parser.set_defaults(
                 **{
@@ -193,6 +179,15 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             args = parser.parse_args(list(commandline_args))
             if args.checkpoint is None or args.initial_frame is None:
                 parser.error("--checkpoint and --initial-frame are required")
+            if (
+                (selected.fp8_weights is not None or selected.nvfp4_weights is not None)
+                and selected.precision is None
+                and args.precision == "bf16"
+            ):
+                parser.error(
+                    "--fp8-weights/--nvfp4-weights requires --precision fp8|nvfp4|hybrid "
+                    "(or a quantized --config preset)"
+                )
             config = Cosmos3HDreamsConfig(
                 **{
                     field.name: getattr(args, field.name)
@@ -203,6 +198,7 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             self.scenes[scene["name"]] = config
             self.scene_labels[scene["name"]] = scene["label"]
         self._config = next(iter(self.scenes.values()))
+        self._profile_launch = {"preset": preset_name, "session_config": selected.session_config}
 
     def create_session(self) -> Cosmos3HDreamsSession:
         """Create one uninitialized generation session."""
@@ -210,7 +206,9 @@ class Cosmos3HDreamsApplication(IFlashDreamsApplication):
             raise RuntimeError(
                 "Cosmos3HDreamsApplication.init() must run before create_session()."
             )
-        return Cosmos3HDreamsSession(config=self._config)
+        session = Cosmos3HDreamsSession(config=self._config)
+        session.profile_launch.update(self._profile_launch)
+        return session
 
 
 def create_app() -> IFlashDreamsApplication:

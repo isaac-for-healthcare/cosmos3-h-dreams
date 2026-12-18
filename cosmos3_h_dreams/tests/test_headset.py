@@ -156,11 +156,6 @@ def test_application_selects_headset_without_an_action_file(tmp_path) -> None:
     assert isinstance(session, Cosmos3HDreamsSession)
     assert application.supports_session_reset
     assert session.config.actions is None
-    assert session.config.headset_transport == "webxr"
-    assert (session.config.headset_jaw_open, session.config.headset_jaw_closed) == (
-        1.0,
-        -2.0,
-    )
 
 
 def test_headset_pose_rows_are_relative_to_the_window_reference() -> None:
@@ -272,13 +267,18 @@ def test_headset_source_keeps_its_pose_anchor_across_chunks(
     )
     source._calibrated = True
     source._action_reference_frame = frames[0]
+    for index, frame in enumerate(frames):
+        frame.update(profile_sample_id=index, profile_capture_ns=index * 10)
     source._frames.extend(frames)
 
-    first = source.next_actions(2)
-    second = source.next_actions(2)
+    first_window, second_window = [], []
+    first = source.next_actions(2, captured=first_window)
+    second = source.next_actions(2, captured=second_window)
     source.reset_calibration()
     source.close()
 
+    assert first_window == [(0, 0), (1, 10), (2, 20)]
+    assert second_window == [(2, 20), (3, 30), (4, 40)]
     np.testing.assert_allclose(first[:, 0], (10.0, 20.0))
     np.testing.assert_allclose(second[:, 0], (30.0, 40.0))
     np.testing.assert_allclose(first[:, 9], (-2.0, -2.0))
@@ -432,6 +432,9 @@ def test_session_uses_live_headset_actions(
             initial_frame=frame,
             prompt="A robot folds a towel.",
             device="cpu",
+            chunk_size=4,
+            cache_mode="cat",
+            compile_denoise=False,
         ),
         model_factory=lambda **_kwargs: _Model(rollout),
         headset_source_factory=create_source,
@@ -447,7 +450,6 @@ def test_session_uses_live_headset_actions(
 
     assert source is not None
     assert source.started and source.closed
-    assert source.kwargs["transport"] == "webxr"
     assert result.metadata["action_rows"] == 16
     assert result.metadata["action_capture_ns"] == 1234
     assert len(rollout.actions) == 1
@@ -481,6 +483,9 @@ def test_live_session_presents_calibration_before_generation(
             prompt="A robot folds a towel.",
             device="cpu",
             fps=10.0,
+            chunk_size=4,
+            cache_mode="cat",
+            compile_denoise=False,
         ),
         model_factory=lambda **_kwargs: _Model(rollout),
         headset_source_factory=create_source,
@@ -545,6 +550,9 @@ def test_session_reset_rebuilds_rollout_from_initial_frame(
             prompt="A robot folds a towel.",
             device="cpu",
             fps=10.0,
+            chunk_size=4,
+            cache_mode="cat",
+            compile_denoise=False,
         ),
         model_factory=lambda **_kwargs: _ResetModel(),
         headset_source_factory=create_source,

@@ -18,13 +18,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
 from pathlib import Path
 
-from cosmos3_h_dreams._runtime._compile_modes import COMPILE_DENOISE_MODES
-from cosmos3_h_dreams._runtime._hand_kv_session import validate_cache_options
+import torch
 
+from cosmos3_h_dreams._runtime._attention import sdpa_supports_native_gqa
+from cosmos3_h_dreams._runtime._hand_kv_session import (
+    ATTENTION_VARIANTS,
+    DENOISE_STEPS,
+    validate_cache_options,
+)
+from cosmos3_h_dreams._runtime._spec import SPEC
+from cosmos3_h_dreams._runtime._weight_overlay import mlp_precision
+
+DEFAULT_DOMAIN_ID = 25
 COSMOS_H_DOMAIN_ID = 32
+
+PRECISIONS = ("bf16", "fp8", "nvfp4", "hybrid")
+DEFAULT_HYBRID_FP8_MLP_LAYERS = 12
+DEFAULT_PRESET = "realtime-4step"
 
 """Default text condition for CMR replay and headset sessions."""
 DEFAULT_PROMPT = (
@@ -32,9 +44,9 @@ DEFAULT_PROMPT = (
     "surgical sutures on a tabletop."
 )
 
-"""CMR checkpoint settings with the eager cache path."""
+"""Eager reference settings with Wan VAE and growing cat cache."""
 BASE: dict[str, object] = {
-    "domain_id": 25,
+    "domain_id": DEFAULT_DOMAIN_ID,
     "prompt": DEFAULT_PROMPT,
     "device": "cuda:0",
     "fps": 10.0,
@@ -43,78 +55,101 @@ BASE: dict[str, object] = {
     "seed": 0,
     "chunk_size": 4,
     "denoise_steps": 4,
-    "encoder": "wan",
     "decoder": "wan",
     "window_frames": 12,
     "cache_mode": "cat",
+    "fademem_slots": 12,
+    "fademem_beta": 0.3,
+    "fademem_merge_selection": "cosine",
+    "attention_variant": "default",
+    "precision": "bf16",
     "compile_denoise": False,
-    "compile_denoise_mode": "max-autotune-no-cudagraphs",
-    "cuda_graph_denoise": False,
-    "cuda_graph_warmup_iters": 2,
-    "overlap_cache_update": False,
     "profile": False,
-    "display_fps": 30.0,
 }
 
-"""Opt-in block-cache and compiled denoising settings for CMR measurements."""
-WAN_WAN_CHUNK4_BLOCK_COMPILE: dict[str, object] = {
+"""Compiled high-quality offline replay settings with Wan VAE and block cache."""
+OFFLINE_HQ: dict[str, object] = {
     **BASE,
     "cache_mode": "block",
     "compile_denoise": True,
-    "compile_denoise_mode": "default",
-    "cuda_graph_denoise": True,
-    "overlap_cache_update": True,
 }
 
-WAN_TAEHV_CHUNK4_BLOCK_COMPILE: dict[str, object] = {
-    **WAN_WAN_CHUNK4_BLOCK_COMPILE,
+"""Real-time four-step settings with TAEHV, compiled FadeMem, and split GQA refresh."""
+REALTIME_4STEP: dict[str, object] = {
+    **OFFLINE_HQ,
     "decoder": "taehv",
-}
-
-WAN_WAN_CHUNK3_BLOCK_COMPILE: dict[str, object] = {
-    **WAN_WAN_CHUNK4_BLOCK_COMPILE,
-    "chunk_size": 3,
-}
-
-WAN_TAEHV_CHUNK3_BLOCK_COMPILE: dict[str, object] = {
-    **WAN_TAEHV_CHUNK4_BLOCK_COMPILE,
-    "chunk_size": 3,
-}
-
-WAN_WAN_CHUNK2_BLOCK_COMPILE: dict[str, object] = {
-    **WAN_WAN_CHUNK4_BLOCK_COMPILE,
     "chunk_size": 2,
-}
-
-WAN_TAEHV_CHUNK2_BLOCK_COMPILE: dict[str, object] = {
-    **WAN_TAEHV_CHUNK4_BLOCK_COMPILE,
-    "chunk_size": 2,
-}
-
-WAN_TAEHV_CHUNK2_FADEMEM_COMPILE: dict[str, object] = {
-    **WAN_TAEHV_CHUNK2_BLOCK_COMPILE,
     "cache_mode": "fademem",
-    "fademem_merge_selection": "cosine",
+    "attention_variant": "refresh-split-gqa",
 }
 
-WAN_TAEHV_CHUNK2_2STEPS_FADEMEM_COMPILE: dict[str, object] = {
-    **WAN_TAEHV_CHUNK2_FADEMEM_COMPILE,
+"""Real-time two-step settings with TAEHV, compiled FadeMem, and split GQA refresh."""
+REALTIME_2STEP: dict[str, object] = {
+    **REALTIME_4STEP,
     "denoise_steps": 2,
 }
 
-
-"""Named CLI presets; action source and output options stay on the CLI."""
-COSMOS3_H_DREAMS_PRESETS: dict[str, dict[str, object]] = {
-    "base": BASE,
-    "wan-wan-chunk4-block-compile": WAN_WAN_CHUNK4_BLOCK_COMPILE,
-    "wan-taehv-chunk4-block-compile": WAN_TAEHV_CHUNK4_BLOCK_COMPILE,
-    "wan-wan-chunk3-block-compile": WAN_WAN_CHUNK3_BLOCK_COMPILE,
-    "wan-taehv-chunk3-block-compile": WAN_TAEHV_CHUNK3_BLOCK_COMPILE,
-    "wan-wan-chunk2-block-compile": WAN_WAN_CHUNK2_BLOCK_COMPILE,
-    "wan-taehv-chunk2-block-compile": WAN_TAEHV_CHUNK2_BLOCK_COMPILE,
-    "wan-taehv-chunk2-fademem-compile": WAN_TAEHV_CHUNK2_FADEMEM_COMPILE,
-    "wan-taehv-chunk2-2steps-fademem-compile": WAN_TAEHV_CHUNK2_2STEPS_FADEMEM_COMPILE,
+REALTIME_4STEP_FP8: dict[str, object] = {
+    **REALTIME_4STEP,
+    "precision": "fp8",
 }
+
+REALTIME_4STEP_HYBRID: dict[str, object] = {
+    **REALTIME_4STEP,
+    "precision": "hybrid",
+}
+
+REALTIME_4STEP_NVFP4: dict[str, object] = {
+    **REALTIME_4STEP,
+    "precision": "nvfp4",
+}
+
+
+"""Named CLI presets; asset paths and output options stay on the CLI or YAML."""
+COSMOS3_H_DREAMS_PRESETS: dict[str, dict[str, object]] = {
+    "realtime-2step": REALTIME_2STEP,
+    "realtime-4step": REALTIME_4STEP,
+    "realtime-4step-fp8": REALTIME_4STEP_FP8,
+    "realtime-4step-hybrid": REALTIME_4STEP_HYBRID,
+    "realtime-4step-nvfp4": REALTIME_4STEP_NVFP4,
+    "offline-hq": OFFLINE_HQ,
+    "debug": BASE,
+}
+
+"""Backwards-compatible aliases for legacy preset names."""
+COSMOS3_H_DREAMS_PRESET_ALIASES: dict[str, dict[str, object]] = {
+    "base": BASE,
+    "wan-wan-chunk4-block-compile": OFFLINE_HQ,
+    "wan-wan-chunk4-fademem-compile": {
+        **REALTIME_4STEP,
+        "decoder": "wan",
+        "chunk_size": 4,
+    },
+    "wan-taehv-chunk4-block-compile": {**OFFLINE_HQ, "decoder": "taehv"},
+    "wan-wan-chunk3-block-compile": {**OFFLINE_HQ, "chunk_size": 3},
+    "wan-taehv-chunk3-block-compile": {
+        **OFFLINE_HQ,
+        "decoder": "taehv",
+        "chunk_size": 3,
+    },
+    "wan-wan-chunk2-block-compile": {**OFFLINE_HQ, "chunk_size": 2},
+    "wan-taehv-chunk2-block-compile": {
+        **OFFLINE_HQ,
+        "decoder": "taehv",
+        "chunk_size": 2,
+    },
+    "wan-taehv-chunk2-fademem-compile": REALTIME_4STEP,
+    "wan-taehv-chunk2-2steps-fademem-compile": REALTIME_2STEP,
+}
+
+
+def resolve_model_preset(name: str) -> dict[str, object]:
+    """Return a model preset dictionary by canonical name or legacy alias."""
+    if name in COSMOS3_H_DREAMS_PRESETS:
+        return COSMOS3_H_DREAMS_PRESETS[name]
+    if name in COSMOS3_H_DREAMS_PRESET_ALIASES:
+        return COSMOS3_H_DREAMS_PRESET_ALIASES[name]
+    raise KeyError(name)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -127,73 +162,46 @@ class Cosmos3HDreamsConfig:
     initial_frame: Path
     """Image establishing latent frame zero."""
 
-    prompt: str
+    prompt: str = DEFAULT_PROMPT
     """Text description conditioning the generated rollout."""
 
     actions: Path | None = None
     """NumPy replay containing ``[N, 28]`` actions, if replay is selected."""
 
-    domain_id: int = COSMOS_H_DOMAIN_ID
+    domain_id: int = DEFAULT_DOMAIN_ID
     """Checkpoint embodiment row selected by the domain-aware action projection."""
 
     normalizer: Path | None = None
     """Optional ``.npz`` containing 28D ``offset`` and ``scale`` arrays."""
 
-    headset_transport: str = "webxr"
-    """Headset controller transport: hosted ``webxr``."""
-
-    headset_relay_url: str | None = None
-    """Optional external WebXR controller relay URL."""
-
-    headset_port: int = 8444
-    """Local port used by the managed headset controller transport."""
-
-    headset_startup_timeout_s: float = 300.0
-    """Maximum wait for the first tracked controller pair."""
-
-    headset_manual_xr: bool = False
-    """Leave entry into hosted WebXR immersive mode to the operator."""
-
-    headset_jaw_open: float = 1.0
-    """Model-space jaw target sent while the index trigger is released."""
-
-    headset_jaw_closed: float = -2.0
-    """Model-space jaw target sent while the index trigger is clicked."""
-
-    credential_path: str | None = None
-    """Optional credential used to fetch a remote checkpoint."""
-
     device: str = "cuda:0"
     """Torch device hosting the model and decoder."""
 
-    fps: float = 15.0
+    fps: float = 10.0
     """Action and generated-video frame rate used for temporal mRoPE."""
 
-    height: int = 368
+    height: int = 480
     """Generated content height and VAE input height in pixels."""
 
-    width: int = 640
+    width: int = 832
     """Generated content width and VAE input width in pixels."""
 
     seed: int = 0
     """Base seed for deterministic rollout noise."""
 
-    chunk_size: int = 4
+    chunk_size: int = 2
     """Maximum latent frames generated by one model step."""
 
     denoise_steps: int = 4
-    """Number of checkpoint-distilled denoising steps."""
+    """Number of checkpoint-distilled denoising steps (2 or 4)."""
 
-    encoder: str = "wan"
-    """Initial-frame encoder; only the Wan encoder is currently supported."""
-
-    decoder: str = "wan"
+    decoder: str = "taehv"
     """Decoder implementation: ``wan``, ``taehv``, or ``taehv2super``."""
 
     window_frames: int = 12
     """Generated latent frames retained in the rolling attention history."""
 
-    cache_mode: str = "cat"
+    cache_mode: str = "fademem"
     """Cache mechanism: ``cat``, ``block``, or bounded ``fademem`` memory."""
 
     fademem_slots: int = 12
@@ -202,29 +210,107 @@ class Cosmos3HDreamsConfig:
     fademem_beta: float = 0.3
     """FadeMem power-law distance exponent in (0, 1]."""
 
-    fademem_merge_selection: str = "age"
+    fademem_merge_selection: str = "cosine"
     """Adjacent-pair ranking: ``age`` or whole clean-latent ``cosine``."""
 
-    overlap_cache_update: bool = False
-    """Update fixed-buffer caches on a side CUDA stream."""
+    attention_variant: str = "refresh-split-gqa"
+    """SDPA selection for denoising and refresh, or a saturated refresh specialization."""
 
-    compile_denoise: bool = False
-    """Compile the fixed-shape denoising call with ``torch.compile``."""
+    precision: str = "bf16"
+    """Generator MLP precision mode: ``bf16``, ``fp8``, ``nvfp4``, or ``hybrid``."""
 
-    compile_denoise_mode: str = "max-autotune-no-cudagraphs"
-    """Compilation mode passed to the shared denoising runtime."""
+    fp8_mlp_layers: int | None = None
+    """Leading FP8 generator MLPs for ``hybrid`` precision (default 12 of 36)."""
 
-    cuda_graph_denoise: bool = False
-    """Capture the compiled denoising call in a CUDA graph."""
+    fp8_weights: Path | None = None
+    """Generator-MLP FP8 overlay directory for ``fp8`` or ``hybrid`` precision."""
 
-    cuda_graph_warmup_iters: int = 2
-    """Number of CUDA graph warmup calls before capture."""
+    nvfp4_weights: Path | None = None
+    """SM120 NVFP4 generator-MLP overlay directory for ``nvfp4`` or ``hybrid`` precision."""
+
+    compile_denoise: bool = True
+    """Compile denoising (and FadeMem refresh on CUDA) with ``torch.compile``."""
 
     profile: bool = False
     """Record synchronized per-stage rollout measurements."""
 
-    display_fps: float = 30.0
-    """Display frame rate for the Cosmos3-H-Dreams viewer."""
+    @property
+    def _is_cuda(self) -> bool:
+        return torch.device(self.device).type == "cuda"
+
+    @property
+    def overlap_cache_update(self) -> bool:
+        """Update fixed-buffer caches on a side CUDA stream when on CUDA."""
+        return self.cache_mode in {"block", "fademem"} and self._is_cuda
+
+    @property
+    def group_fademem_cache(self) -> bool:
+        """Batch FadeMem cache operations in groups of six layers."""
+        return self.cache_mode == "fademem"
+
+    @property
+    def reuse_cache_rope(self) -> bool:
+        """Share temporal positional factors across FadeMem layers."""
+        return self.cache_mode == "fademem"
+
+    @property
+    def compile_cache_refresh(self) -> bool:
+        """Compile saturated FadeMem refresh layers whenever compiled denoising runs on CUDA."""
+        return self.cache_mode == "fademem" and self.compile_denoise and self._is_cuda
+
+    @property
+    def effective_attention_variant(self) -> str:
+        """Resolve attention variant with graceful fallbacks when compiled refresh is inactive."""
+        if self.attention_variant.startswith("refresh-split"):
+            if not self.compile_cache_refresh:
+                return "default"
+            if (
+                self.attention_variant == "refresh-split-gqa"
+                and not sdpa_supports_native_gqa()
+            ):
+                return "refresh-split"
+        return self.attention_variant
+
+    @property
+    def compile_denoise_mode(self) -> str:
+        """Fixed torch.compile mode paired with explicit CUDA graph capture."""
+        return "default"
+
+    @property
+    def cuda_graph_denoise(self) -> bool:
+        """Capture compiled denoising calls into CUDA graphs on CUDA devices."""
+        return self.compile_denoise and self._is_cuda
+
+    @property
+    def cuda_graph_warmup_iters(self) -> int:
+        """Warmup calls before CUDA graph capture."""
+        return 2
+
+    @property
+    def fp8_attention_qo(self) -> bool:
+        """Quantize generator attention Q/O projections whenever quantized precision is active."""
+        return self.precision != "bf16"
+
+    @property
+    def active_fp8_weights(self) -> Path | None:
+        """Active FP8 overlay directory for the selected precision."""
+        return self.fp8_weights if self.precision in {"fp8", "hybrid"} else None
+
+    @property
+    def active_nvfp4_weights(self) -> Path | None:
+        """Active NVFP4 overlay directory for the selected precision."""
+        return self.nvfp4_weights if self.precision in {"nvfp4", "hybrid"} else None
+
+    @property
+    def active_fp8_mlp_layers(self) -> int | None:
+        """Active leading FP8 MLP layer count for hybrid precision."""
+        if self.precision != "hybrid":
+            return None
+        return (
+            DEFAULT_HYBRID_FP8_MLP_LAYERS
+            if self.fp8_mlp_layers is None
+            else self.fp8_mlp_layers
+        )
 
     def __post_init__(self) -> None:
         if not self.initial_frame.is_file():
@@ -245,36 +331,26 @@ class Cosmos3HDreamsConfig:
             raise ValueError("prompt must not be empty")
         if self.fps <= 0:
             raise ValueError("fps must be positive")
-        if self.headset_transport != "webxr":
-            raise ValueError(f"unknown headset transport {self.headset_transport!r}")
-        if not 1 <= self.headset_port <= 65535:
-            raise ValueError("headset_port must be between 1 and 65535")
-        if self.headset_startup_timeout_s <= 0:
-            raise ValueError("headset_startup_timeout_s must be positive")
-        if not (
-            isfinite(self.headset_jaw_closed)
-            and isfinite(self.headset_jaw_open)
-            and self.headset_jaw_closed < self.headset_jaw_open
-        ):
-            raise ValueError("headset jaw values must be finite with closed < open")
         if self.height <= 0 or self.width <= 0:
             raise ValueError("height and width must be positive")
         if self.height % 16 or self.width % 16:
             raise ValueError("height and width must be divisible by 16")
         if self.chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
-        if not 1 <= self.denoise_steps <= 4:
-            raise ValueError("denoise_steps must be between 1 and 4")
+        if self.denoise_steps not in DENOISE_STEPS:
+            choices = ", ".join(str(step) for step in DENOISE_STEPS)
+            raise ValueError(f"denoise_steps must be one of: {choices}")
         if self.window_frames <= 0:
             raise ValueError("window_frames must be positive")
-        if self.encoder != "wan":
-            raise ValueError(
-                f"unknown encoder {self.encoder!r}; only 'wan' is supported"
-            )
         if self.decoder not in {"wan", "taehv", "taehv2super"}:
             raise ValueError(f"unknown decoder {self.decoder!r}")
         if self.cache_mode not in {"cat", "block", "fademem"}:
             raise ValueError(f"unknown cache mode {self.cache_mode!r}")
+        if self.attention_variant not in ATTENTION_VARIANTS:
+            raise ValueError(
+                f"attention_variant must be one of {ATTENTION_VARIANTS}, "
+                f"got {self.attention_variant!r}"
+            )
         validate_cache_options(
             cache_mode=self.cache_mode,
             fademem_slots=self.fademem_slots,
@@ -282,15 +358,50 @@ class Cosmos3HDreamsConfig:
             fademem_merge_selection=self.fademem_merge_selection,
             window_frames=self.window_frames,
             overlap_cache_update=self.overlap_cache_update,
+            group_fademem_cache=self.group_fademem_cache,
+            reuse_cache_rope=self.reuse_cache_rope,
+            compile_cache_refresh=self.compile_cache_refresh,
+            attention_variant=self.effective_attention_variant,
             compile_denoise=self.compile_denoise,
+            device=self.device,
         )
-        if self.compile_denoise_mode not in COMPILE_DENOISE_MODES:
+        if self.precision not in PRECISIONS:
             raise ValueError(
-                f"unknown compile denoise mode {self.compile_denoise_mode!r}"
+                f"precision must be one of {PRECISIONS}, got {self.precision!r}"
             )
-        if self.cuda_graph_denoise and not self.compile_denoise:
-            raise ValueError("cuda_graph_denoise requires compile_denoise=True")
-        if self.cuda_graph_warmup_iters < 0:
-            raise ValueError("cuda_graph_warmup_iters must be non-negative")
-        if self.display_fps <= 0:
-            raise ValueError("display_fps must be positive")
+        if self.fp8_mlp_layers is not None:
+            layer_count = SPEC.llm.num_layers
+            if (
+                type(self.fp8_mlp_layers) is not int
+                or not 0 <= self.fp8_mlp_layers <= layer_count
+            ):
+                raise ValueError(
+                    f"fp8_mlp_layers must be an integer between 0 and {layer_count}"
+                )
+        if self.precision != "bf16" and not self._is_cuda:
+            raise ValueError(
+                f"precision={self.precision!r} requires a CUDA device"
+            )
+        if self.precision in {"fp8", "hybrid"}:
+            if self.fp8_weights is None:
+                raise ValueError(
+                    f"precision={self.precision!r} requires --fp8-weights"
+                )
+            if not self.fp8_weights.is_dir():
+                raise FileNotFoundError(
+                    f"Cosmos3-H-Dreams fp8_weights directory does not exist: {self.fp8_weights}"
+                )
+        if self.precision in {"nvfp4", "hybrid"}:
+            if self.nvfp4_weights is None:
+                raise ValueError(
+                    f"precision={self.precision!r} requires --nvfp4-weights"
+                )
+            if not self.nvfp4_weights.is_dir():
+                raise FileNotFoundError(
+                    f"Cosmos3-H-Dreams nvfp4_weights directory does not exist: {self.nvfp4_weights}"
+                )
+        mlp_precision(
+            self.active_fp8_weights,
+            self.active_nvfp4_weights,
+            self.active_fp8_mlp_layers,
+        )

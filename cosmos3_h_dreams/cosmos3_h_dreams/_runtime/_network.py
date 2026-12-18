@@ -34,6 +34,7 @@ from torch import Tensor
 
 from cosmos3_h_dreams._runtime._attention import (
     cached_joint_attention,
+    temporal_split_attention,
     mot_joint_attention,
     valid_length_cached_attention,
 )
@@ -535,6 +536,16 @@ class _MoTLayer(nn.Module):
         h = h + self.gen.mlp(self.gen.post_attention_layernorm(h))
         return h
 
+    def gen_cache_kv(self, h: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor]:
+        """Build final-layer clean cache entries without computing unused hidden states."""
+        attn = self.gen.self_attn
+        hn = self.gen.input_layernorm(h)
+        shape = (*h.shape[:2], attn.num_kv_heads, attn.head_dim)
+        key = attn.k_norm(attn.k_proj(hn).view(shape)).transpose(1, 2)
+        value = attn.v_proj(hn).view(shape).transpose(1, 2)
+        rotated = (key * cos.unsqueeze(1)) + (_rotate_half(key) * sin.unsqueeze(1))
+        return rotated.detach(), value.detach()
+
     def gen_compute_with_kv(
         self,
         h: Tensor,
@@ -591,9 +602,16 @@ class _MoTLayer(nn.Module):
                 ga.num_kv_groups,
                 native_gqa_attention=native_gqa_attention,
             )
-            attn = cached_joint_attention(
-                q, kr, vr, n_cached, within_mask, enable_gqa=native_gqa_attention
-            )
+            if causal_block_tokens is None:
+                attn = cached_joint_attention(
+                    q, kr, vr, n_cached, within_mask, enable_gqa=native_gqa_attention
+                )
+            else:
+                if within_mask is not None:
+                    raise ValueError("Pass either within_mask or causal_block_tokens")
+                attn = temporal_split_attention(
+                    q, kr, vr, n_cached, causal_block_tokens, enable_gqa=native_gqa_attention
+                )
         attn = attn.transpose(1, 2).reshape(b, s, -1)
         h = h + ga.o_proj(attn)
         h = h + self.gen.mlp(self.gen.post_attention_layernorm(h))

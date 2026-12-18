@@ -232,6 +232,7 @@ def parse_xr_frame(
 # validator rebuilds frames from known keys, so anything not listed here is
 # dropped on the way in.
 TRACE_KEYS = ("client_upload_queued_ns", "client_upload_started_ns")
+PROFILE_SAMPLE_KEYS = ("profile_sample_id", "profile_capture_ns")
 
 SOURCE_PROVENANCE_KEYS = (
     "source_frame_index",
@@ -296,7 +297,7 @@ def validate_controller_frame(raw: object) -> ControllerFrame:
                 "controller frame source_frame_index_is_exact must be a boolean"
             )
         frame[SOURCE_FRAME_INDEX_IS_EXACT_KEY] = exact
-    for key in TRACE_KEYS:
+    for key in (*TRACE_KEYS, *PROFILE_SAMPLE_KEYS):
         stamp = value.get(key)
         if isinstance(stamp, int):
             frame[key] = stamp

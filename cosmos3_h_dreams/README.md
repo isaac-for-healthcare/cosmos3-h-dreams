@@ -53,35 +53,54 @@ The optional `taehv2super` decoder requires an accessible checkpoint specified b
 
 ## Inference presets
 
-Select a model preset with `--config`. Presets supply inference settings; asset
-paths and output destinations are configured separately. Explicit CLI options
-override preset values. Definitions live in
+Select a model preset with `--config` (default: `realtime-4step`). Presets supply
+inference settings; asset paths and output destinations are configured separately.
+Explicit CLI options override preset values. Definitions live in
 [config.py](cosmos3_h_dreams/config.py).
 
-| Preset | Decoder | Latent frames/chunk | Denoising steps | Cache |
-| --- | --- | --- | --- | --- |
-| `base` | Wan | 4 | 4 | Eager `cat` |
-| `wan-wan-chunk4-block-compile` | Wan | 4 | 4 | Compiled block |
-| `wan-taehv-chunk4-block-compile` | TAEHV | 4 | 4 | Compiled block |
-| `wan-wan-chunk3-block-compile` | Wan | 3 | 4 | Compiled block |
-| `wan-taehv-chunk3-block-compile` | TAEHV | 3 | 4 | Compiled block |
-| `wan-wan-chunk2-block-compile` | Wan | 2 | 4 | Compiled block |
-| `wan-taehv-chunk2-block-compile` | TAEHV | 2 | 4 | Compiled block |
-| `wan-taehv-chunk2-fademem-compile` | TAEHV | 2 | 4 | Compiled FadeMem |
-| `wan-taehv-chunk2-2steps-fademem-compile` | TAEHV | 2 | 2 | Compiled FadeMem |
+| Preset | Decoder | Latent frames/chunk | Denoising steps | Cache | Precision |
+| --- | --- | --- | --- | --- | --- |
+| `realtime-2step` | TAEHV | 2 | 2 | Compiled FadeMem | BF16 |
+| `realtime-4step` | TAEHV | 2 | 4 | Compiled FadeMem | BF16 |
+| `realtime-4step-fp8` | TAEHV | 2 | 4 | Compiled FadeMem | FP8 |
+| `realtime-4step-hybrid` | TAEHV | 2 | 4 | Compiled FadeMem | Hybrid (12 FP8 + 24 NVFP4) |
+| `realtime-4step-nvfp4` | TAEHV | 2 | 4 | Compiled FadeMem | NVFP4 |
+| `offline-hq` | Wan | 4 | 4 | Compiled block | BF16 |
+| `debug` | Wan | 4 | 4 | Eager `cat` | BF16 |
+
+Legacy preset names (`base`, `wan-taehv-chunk2-fademem-compile`,
+`wan-taehv-chunk2-2steps-fademem-compile`, etc.) remain supported as aliases.
 
 All named presets use the Wan image encoder, a 480 × 832 canvas, domain 25,
-and 10 Hz model timing. Compiled presets enable CUDA graphs and overlapping
-cache updates. FadeMem presets select cosine merge ranking. Choose settings
+and 10 Hz model timing. Compiled presets automatically enable CUDA graphs,
+overlapping cache updates, grouped FadeMem history rotation, temporal RoPE reuse,
+compiled FadeMem refresh, and split GQA refresh attention on CUDA. Pass
+`--no-compile-denoise` to run eagerly without compilation. Choose settings
 that match the checkpoint's training conditions; other resolutions and domain
 IDs require separate validation. Height and width must be divisible by 16.
 
-The bundled [real_time_2steps.yaml](configs/real_time_2steps.yaml) selects the
-last model preset and the independent `headset-base` transport preset. `headset-base`
-uses controller acquisition at up to 30 Hz and MJPEG playback at 20 fps. Without
-that headset preset, the server defaults to MJPEG at 30 display fps and acquisition
-at the model rate. Changing display FPS only changes playback pacing; changing
-model FPS changes temporal conditioning.
+Headset serving uses an independent preset via `--headset-config` (or
+`headset.preset` in session YAML). Overlapping playback, GPU frame conversion,
+a dedicated inference thread, and deadline-paced JPEG encoding are always enabled.
+
+| Headset preset | Acquisition (`--headset-input-fps`) | Playback (`--display-fps`) | Lead (`--generation-lead-ms`) |
+| --- | --- | --- | --- |
+| `headset-auto` *(default)* | `auto` (matches `display_fps`) | `auto` (calibrated on GPU) | `auto` (calibrated + rolling p90) |
+| `headset-20fps` *(alias `headset-base`)* | 30 Hz | 20 fps | 0 ms |
+| `headset-30fps` *(alias `headset-30fps-lead265`)* | 30 Hz | 30 fps | 265 ms |
+
+The bundled session configs—[real_time_2steps.yaml](configs/real_time_2steps.yaml)
+(`realtime-2step`), [real_time_4steps.yaml](configs/real_time_4steps.yaml)
+(`realtime-4step`), and
+[real_time_4steps_first12fp8.yaml](configs/real_time_4steps_first12fp8.yaml)
+(`realtime-4step-hybrid`, first 12 MLP layers FP8 + remaining NVFP4)—all use
+`headset-auto` so playback rate, acquisition rate, and generation lead adapt to
+your GPU and precision automatically. Pass explicit values (e.g.
+`--display-fps 30`, `--headset-input-fps 30`, `--generation-lead-ms 145`) to pin
+any of them. Changing display FPS only changes playback pacing; changing model
+FPS changes temporal conditioning.
+
+We recommend using the 4-step checkpoint (`c3-h-d_4-step_model_bf16.safetensors`) with `realtime-4step` (or its quantized variants), and the 2-step checkpoint (`c3-h-d_2-step_model_bf16.safetensors`) with `realtime-2step`. Mixing them may result in suboptimal visual quality.
 
 We recommend using the 4-step checkpoint (`c3-h-d_4-step_model_bf16.safetensors`) with the `wan-taehv-chunk2-fademem-compile` preset, and the 2-step checkpoint (`c3-h-d_2-step_model_bf16.safetensors`) with the `wan-taehv-chunk2-2steps-fademem-compile` preset. Mixing them may result in suboptimal visual quality.
 
@@ -91,16 +110,15 @@ We recommend using the 4-step checkpoint (`c3-h-d_4-step_model_bf16.safetensors`
 uv run --no-sync --package flashdreams-cosmos3-h-dreams \
   flashdreams-run cosmos3-h-dreams \
   --output mp4 --output-path replay.mp4 \
-  --config wan-taehv-chunk2-block-compile \
+  --config offline-hq \
   --checkpoint checkpoints/model.safetensors \
   --initial-frame assets/example_data/scenes/example_frame.png \
   --actions assets/example_data/scenes/trajectory.npy
 ```
 
 Block cache and FadeMem require full chunks, including the final chunk: the action row
-count must be divisible by `4 × chunk_size` (8 for chunk2, 12 for chunk3,
-16 for chunk4). Use eager `cat` for a partial final chunk, for example with
-`--config base`.
+count must be divisible by `4 × chunk_size` (8 for chunk2, 16 for chunk4). Use
+eager `cat` for a partial final chunk, for example with `--config debug`.
 
 For available options:
 
@@ -132,8 +150,9 @@ server itself. For direct LAN access from the headset, start it with
 browser and select **Enter VR**. Remote access over an SSH tunnel is described
 under [Video transport and remote access](#video-transport-and-remote-access).
 The initial image is displayed during startup. Compiled configurations run
-warmup before accepting live input; the page reports loading, compilation, and
-readiness. The first startup with a cold compiler cache can take time.
+warmup and (under `headset-auto`) a brief steady-state frame-rate calibration
+before accepting live input; the page reports loading, compilation, calibration,
+and readiness. The first startup with a cold compiler cache can take time.
 
 Track both controllers, release both triggers, and hold still for calibration.
 A stable pose is captured after 0.3 seconds within the configured movement
@@ -149,11 +168,11 @@ generation history and calibration.
 
 ```yaml
 runtime:
-  preset: wan-taehv-chunk2-2steps-fademem-compile
+  preset: realtime-2step
   checkpoint: data_local/checkpoints/model.safetensors
 
 headset:
-  preset: headset-base
+  preset: headset-auto
   cert: cert.pem
   key: key.pem
 
@@ -180,8 +199,8 @@ resolve from the launch directory.
 - Controller translation and rotation drive the corresponding instrument from
   the calibrated reference pose.
 - Index triggers close the jaws when squeezed and reopen them when released.
-  `--headset-jaw-open` and `--headset-jaw-closed` set model-space targets (defaults
-  `+1` and `-2`).
+  `jaw_open` and `jaw_closed` can be configured under `headset:` in session YAML
+  (defaults `+1.0` and `-2.0`).
 - Grip buttons drive the energy channel. Each controller’s primary button supplies the primary-button channel.
 - Hold both controllers’ primary buttons for one second to restart and recalibrate. The page also provides
   **Reset simulation**.
@@ -210,11 +229,14 @@ rather than accumulating an unbounded queue.
 
 ## Performance and diagnostics
 
-Append `--profile` to record stage timings, or `--print-actions` to the headset
-command to log normalized action rows and sampled controller poses. Action rows
-are consumed and printed in chunks. Profiling synchronizes GPU work and can
-change performance; compare steady-state runs after compilation and cache fill,
-then repeat without profiling.
+Append `--profile` to record model stages with CUDA events. The headset command
+also adds a small JPEG frame marker and records XR draw submission. The measured
+steady interval starts after compilation and cache fill. See the
+[profiling baseline](../docs/realtime-profiling-plan.md) for the procedure and
+profile-on versus profile-off measurements.
+
+Append `--print-actions` to the headset command to log normalized action rows
+and sampled controller poses in chunks.
 
 On CUDA, `--profile` also reports peak and time-weighted average VRAM allocated
 and reserved by PyTorch, including weights, KV cache, and decoder memory. Peaks
@@ -230,34 +252,77 @@ eight actions. Acquiring measured poses at 30 Hz retimes those actions into the
 10 Hz model timeline; it does not establish physical motion parity. Increasing
 display FPS does not increase generation throughput or interpolate frames.
 
-Playback overlap is enabled by default. `--no-overlap-playback` selects sequential
-generation and playback. For MJPEG diagnostics, compare `input`, `generation`,
-`queue_wait`, and `boundary_interval` after warmup. `pose_age_first_frame` runs
-from server receipt of the newest pose in a block to its first JPEG publication;
-it excludes network delivery and headset rendering.
+The bundled browser pages request eager MJPEG headers so they can display the
+current image while the next frame is being generated. When the
+controller WebSocket has queued data, the browser skips that pose sample and
+tries again with fresh input on its next XR frame.
 
-### Cache options
+Overlapping playback, CUDA RGB frame conversion, a dedicated inference worker
+thread, and deadline-paced JPEG encoding are always enabled. By default
+(`headset-auto`), startup runs a short steady-state benchmark right after model
+warmup to calibrate `--display-fps` and `--generation-lead-ms` for the current
+GPU and precision, sets `--headset-input-fps` to match `--display-fps`, and
+tracks a rolling p90 of steady chunk times to keep `--generation-lead-ms` tuned
+during the session. Override any of them with explicit values (`--display-fps`,
+`--headset-input-fps`, `--generation-lead-ms N`, where `0` disables the lead
+delay), or select a fixed preset (`headset-20fps`, `headset-30fps`). Check
+cadence and action latency with `--profile`.
 
-- `cat`: eager rolling cache; accepts partial final chunks.
-- `block`: fixed-buffer cache; requires full chunks. `--window-frames` controls
-  the rolling attention history.
-- `fademem`: bounded historical entries, configured with `--fademem-slots` and
-  `--fademem-beta`. `--window-frames` does not control this mode.
+### Cache and attention settings
+
+Cache and attention settings are configured through presets or under `runtime:`
+in session YAML (`--window-frames` remains available on the CLI for `block` and
+`cat` caches):
+
+- `cache_mode`: `cat` (eager rolling cache; accepts partial final chunks),
+  `block` (fixed ring buffer; requires full chunks), or `fademem` (bounded
+  historical entries configured via `fademem_slots`, `fademem_beta`, and
+  `fademem_merge_selection`).
+- `attention_variant`: `default`, `cudnn`, `refresh-split`, or
+  `refresh-split-gqa` (the default for `realtime-*` presets, automatically
+  falling back to `refresh-split` or `default` when compiled refresh or native
+  GQA is unavailable).
 
 The FadeMem cache is an independent implementation of the method from
 [FadeMem: Distance-Aware Memory Consolidation for Autoregressive Video Diffusion](https://arxiv.org/abs/2606.10671)
 by Yu Lu et al. (2026) to Cosmos3-H-Dreams.
 
-FadeMem merges adjacent historical entries when its budget is exceeded and
-protects the newest entry. Choose `--fademem-merge-selection age` or `cosine`;
-cosine ranks clean latent frames and can miss small tool motion against a large
-stationary background. Cache consolidation can lose scene detail. Validate long
-rollouts and reversals on your checkpoint before choosing it for a workload.
+### Weight overlay requirements
 
-Compiled presets already enable `--compile-denoise`, `--cuda-graph-denoise`, and
-`--overlap-cache-update`. For comparisons, hold the checkpoint, initial frame,
-actions, seed, decoder, and attention budget fixed. CPU checks cover cache logic;
-they do not establish GPU speedups or visual quality.
+Select precision with `--precision {bf16,fp8,nvfp4,hybrid}` (or a quantized
+preset such as `realtime-4step-fp8`, `realtime-4step-hybrid`, or
+`realtime-4step-nvfp4`). Download the original BF16 checkpoint together with the
+quantized weight overlays for the same model and denoising step count.
+
+| `--precision` | Required downloads & flags |
+|---|---|
+| `bf16` *(default)* | Original BF16 checkpoint (`--checkpoint`) |
+| `fp8` | BF16 checkpoint + FP8 overlay (`--fp8-weights`) |
+| `nvfp4` | BF16 checkpoint + NVFP4 overlay (`--nvfp4-weights`) |
+| `hybrid` | BF16 checkpoint + both overlays (`--fp8-weights` and `--nvfp4-weights`) |
+
+For quantized runs, the runtime first tries to load the BF16 checkpoint and
+install the verified generator MLP overlays on CUDA. If CUDA runs out of
+memory during loading, the runtime retries once in system RAM and transfers
+the assembled model to the GPU. This fallback requires enough RAM for the
+checkpoint and selected overlays. Attention query and output projections
+are quantized to rowwise FP8 on the GPU in both cases.
+
+In `hybrid` mode, `--fp8-mlp-layers N` defaults to `12` (FP8 for layers 0–11,
+NVFP4 for layers 12–35; both `--fp8-weights` and `--nvfp4-weights` directories
+are required whenever `--precision hybrid` is selected). You can pass the flags
+directly or use the bundled
+[real_time_4steps_first12fp8.yaml](configs/real_time_4steps_first12fp8.yaml)
+session config:
+
+```bash
+--precision hybrid --fp8-weights data_local/checkpoints/fp8-v1 --nvfp4-weights data_local/checkpoints/nvfp4-v1
+```
+
+Startup asserts that the required overlay directories exist, preflights the
+selected kernels (SM89+ for FP8, SM120 for NVFP4), and verifies shard checksums
+before launching inference. Passing `--precision bf16` overrides any overlay
+paths configured in session YAML.
 
 ## Tests
 

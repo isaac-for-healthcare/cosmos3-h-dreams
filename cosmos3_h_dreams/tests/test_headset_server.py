@@ -78,7 +78,7 @@ def test_mjpeg_stream_does_not_load_webrtc_or_gpl_codecs() -> None:
                 video_chunk=video, layout='thwc', metadata={'action_rows': 1},
             )
             floating = SimpleNamespace(
-                video_chunk=video.float() / 127.5 - 1, layout='thwc',
+                video_chunk=video.float() / 127.5 - 1, layout='thwc', metadata={},
             )
             converted = MjpegFrames().prepare_result_frames(floating)[0]
             assert abs(int(converted[0, 0, 0]) - 220) <= 1
@@ -104,7 +104,8 @@ def test_mjpeg_stream_does_not_load_webrtc_or_gpl_codecs() -> None:
                     async with client.ws_connect('/ws'):
                         reader = MultipartReader.from_response(stream)
                         part = await asyncio.wait_for(reader.next(), timeout=5)
-                        image = Image.open(io.BytesIO(await part.read()))
+                        jpeg = await asyncio.wait_for(part.read(), timeout=3)
+                        image = Image.open(io.BytesIO(jpeg))
                         assert image.size == (6, 4)
                         assert abs(image.getpixel((0, 0))[0] - 220) <= 3
                     stream.close()
@@ -125,26 +126,50 @@ def test_mjpeg_stream_does_not_load_webrtc_or_gpl_codecs() -> None:
 
 
 @pytest.mark.parametrize(
-    "headset_config, flags, input_fps, display_fps, overlap, model_fps",
+    "headset_config, flags, input_fps, display_fps, lead_ms, model_fps, auto_flags",
     [
-        ("headset-base", [], 30, 20, True, 10),
+        ("headset-auto", [], None, None, None, 10, (True, True, True)),
+        ("headset-20fps", [], 30, 20, 0.0, 10, (False, False, False)),
+        ("headset-base", [], 30, 20, 0.0, 10, (False, False, False)),
+        ("headset-30fps", [], 30, 30, 265.0, 10, (False, False, False)),
+        ("headset-30fps-lead265", [], 30, 30, 265.0, 10, (False, False, False)),
         (
-            "headset-base",
+            "headset-20fps",
             [
                 "--headset-input-fps",
                 "15",
                 "--display-fps",
                 "10",
-                "--no-overlap-playback",
+                "--generation-lead-ms",
+                "120",
                 "--fps",
                 "12",
             ],
             15,
             10,
-            False,
+            120.0,
             12,
+            (False, False, False),
         ),
-        (None, [], 10, 30, True, 10),
+        (
+            None,
+            ["--display-fps", "40"],
+            40,
+            40,
+            None,
+            10,
+            (False, True, True),
+        ),
+        (
+            None,
+            ["--headset-input-fps", "30"],
+            30,
+            None,
+            None,
+            10,
+            (True, True, False),
+        ),
+        (None, [], None, None, None, 10, (True, True, True)),
     ],
 )
 def test_headset_preset_and_explicit_overrides(
@@ -154,8 +179,9 @@ def test_headset_preset_and_explicit_overrides(
     flags,
     input_fps,
     display_fps,
-    overlap,
+    lead_ms,
     model_fps,
+    auto_flags,
 ):
     frame = tmp_path / "frame.png"
     frame.touch()
@@ -165,7 +191,7 @@ def test_headset_preset_and_explicit_overrides(
         [
             "headset_server",
             "--config",
-            "wan-taehv-chunk2-2steps-fademem-compile",
+            "realtime-2step",
             "--cert",
             "cert.pem",
             "--key",
@@ -194,6 +220,17 @@ def test_headset_preset_and_explicit_overrides(
     server_module.main()
 
     (manager,) = managers
+    auto_display, auto_lead, auto_input = auto_flags
+    assert (
+        manager._auto_display_fps,
+        manager._auto_generation_lead,
+        manager._auto_input_fps,
+    ) == auto_flags
+    if lead_ms is not None:
+        assert manager.generation_lead_ms == lead_ms
+    assert manager.deadline_pacing and manager.gpu_frame_conversion
+    assert manager.overlap_playback and manager._inference_executor is not None
+    assert manager.session.profile_launch["dedicated_inference_thread"]
     config = manager.session.config
     assert config.checkpoint == "/checkpoint"
     assert config.initial_frame == frame
@@ -203,13 +240,11 @@ def test_headset_preset_and_explicit_overrides(
     assert config.cache_mode == "fademem"
     assert config.fademem_merge_selection == "cosine"
     assert config.compile_denoise and config.cuda_graph_denoise
-    assert config.overlap_cache_update
+    assert config.overlap_cache_update and config.compile_cache_refresh
     assert not config.profile
-    assert manager.frames._period_ns == (
-        0 if input_fps is None else round(1e9 / input_fps)
-    )
-    assert manager.display_fps == display_fps
-    assert manager.overlap_playback is overlap
+    assert manager.frames._period_ns == (0 if input_fps is None else round(1e9 / input_fps))
+    if display_fps is not None:
+        assert manager.display_fps == display_fps
     assert HeadsetServer(
         session=manager.session, frames=manager.frames
     ).overlap_playback
@@ -311,7 +346,7 @@ def test_mjpeg_streams_generated_frames_to_multiple_viewers_and_closes(
                 for reader in readers:
                     part = await asyncio.wait_for(reader.next(), timeout=3)
                     assert part.headers["Content-Type"] == "image/jpeg"
-                    jpeg = bytes(await part.read())
+                    jpeg = bytes(await asyncio.wait_for(part.read(), timeout=3))
                     assert int(part.headers["Content-Length"]) == len(jpeg)
                     image = Image.open(io.BytesIO(jpeg))
                     assert image.size == (6, 4)
@@ -330,6 +365,116 @@ def test_mjpeg_streams_generated_frames_to_multiple_viewers_and_closes(
                 assert await asyncio.wait_for(stream.content.read(), timeout=3) == b""
 
     asyncio.run(check())
+
+
+def test_mjpeg_finishes_each_part_before_another_frame_is_available() -> None:
+    """A paused generator must not leave its last JPEG waiting for MIME headers."""
+    session = SimpleNamespace(
+        init=lambda: None, close=lambda: None,
+        config=SimpleNamespace(fps=10, profile=False),
+    )
+
+    async def check() -> None:
+        manager = HeadsetServer(session=session, frames=LatestHeadsetFrames(fps=10))
+        async with TestClient(TestServer(create_app(manager))) as client:
+            stream = await client.get("/video?eager=1")
+            for index, jpeg in enumerate((b"first-jpeg", b"second-jpeg")):
+                async with manager._jpeg_changed:
+                    manager._jpeg = jpeg
+                    manager._jpeg_version += 1
+                    manager._jpeg_changed.notify_all()
+                header = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                expected = (header if index == 0 else b"") + jpeg + b"\r\n" + header
+                assert await asyncio.wait_for(
+                    stream.content.readexactly(len(expected)), timeout=1
+                ) == expected
+            stream.close()
+
+    asyncio.run(check())
+
+
+
+@pytest.mark.parametrize("deadline_pacing", [False, True])
+def test_mjpeg_deadlines_remove_encode_jitter_without_dropping_frames(monkeypatch, deadline_pacing):
+    now = 0.0
+    published = []
+    delays = [0.005, 0.035, 0.005, 0.025, 0.080, 0.005, 0.005, 0.005]
+
+    async def inline(function, *args):
+        return function(*args)
+
+    async def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def encode(frame):
+        nonlocal now
+        now += delays[frame]
+        return bytes([frame])
+
+    monkeypatch.setattr(server_module.asyncio, "to_thread", inline)
+    monkeypatch.setattr(server_module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(server_module.time, "perf_counter", lambda: now)
+    monkeypatch.setattr(server_module, "encode_rgb_frame_to_jpeg", encode)
+    manager = HeadsetServer(
+        session=SimpleNamespace(config=SimpleNamespace(profile=False)),
+        frames=LatestHeadsetFrames(fps=30),
+        display_fps=20,
+        deadline_pacing=deadline_pacing,
+    )
+    track = object()
+    manager.track = track
+    manager._ready.set()
+    monkeypatch.setattr(
+        manager._jpeg_changed, "notify_all",
+        lambda: published.append((manager._jpeg[0], now)) if manager._jpeg is not None else None,
+    )
+
+    async def check():
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+        result = SimpleNamespace(metadata={})
+        for block in (tuple(range(4)), tuple(range(4, 8))):
+            await manager._publish_mjpeg(track, result, block, now, now)
+        assert [frame for frame, _ in published] == list(range(8))
+        intervals = [b[1] - a[1] for a, b in zip(published, published[1:])]
+        if deadline_pacing:
+            # Late encoding at the chunk boundary delays one frame. It must not
+            # trigger a burst of catch-up frames, drift, or discard any frame.
+            assert intervals == pytest.approx([0.05, 0.05, 0.05, 0.08, 0.05, 0.05, 0.05])
+        else:
+            assert intervals[:3] == pytest.approx([0.08, 0.02, 0.07])
+        await manager.reset_video()
+        manager.track = track
+        manager._ready.set()
+        now_before_reset_frame = now
+        await manager._publish_mjpeg(track, result, (0,), now, now)
+        assert published[-1][1] == pytest.approx(now_before_reset_frame + delays[0])
+
+    asyncio.run(check())
+
+
+def test_mjpeg_deadline_wait_rechecks_disconnect(monkeypatch):
+    async def inline(function, *args):
+        return function(*args)
+
+    async def disconnect(_seconds):
+        manager.track = None
+        manager._ready.clear()
+
+    monkeypatch.setattr(server_module.asyncio, "to_thread", inline)
+    monkeypatch.setattr(server_module.asyncio, "sleep", disconnect)
+    monkeypatch.setattr(server_module, "encode_rgb_frame_to_jpeg", lambda _: b"stale")
+    manager = HeadsetServer(
+        session=SimpleNamespace(config=SimpleNamespace(profile=False)),
+        frames=LatestHeadsetFrames(fps=30),
+        deadline_pacing=True,
+    )
+    track = object()
+    manager.track = track
+    manager._ready.set()
+    manager._last_publish_s = server_module.time.perf_counter()
+    asyncio.run(manager._publish_mjpeg(track, SimpleNamespace(metadata={}), (None,), 0, 0))
+    assert manager._jpeg is None
 
 
 def test_mjpeg_profile_measures_cycle_and_block_boundary(monkeypatch, capsys) -> None:
@@ -384,6 +529,8 @@ def test_mjpeg_profile_measures_cycle_and_block_boundary(monkeypatch, capsys) ->
         frames=LatestHeadsetFrames(fps=10),
         display_fps=20,
         overlap_playback=False,
+        deadline_pacing=False,
+        dedicated_inference_thread=False,
     )
 
     async def check():
@@ -446,6 +593,7 @@ def test_mjpeg_overlap_is_bounded_and_preserves_frame_order(monkeypatch, overlap
             frames=LatestHeadsetFrames(fps=10),
             display_fps=1000,
             overlap_playback=overlap,
+            dedicated_inference_thread=False,
         )
         manager.socket = object()
         manager.track = server_module.MjpegFrames()
@@ -526,6 +674,7 @@ def test_mjpeg_overlap_discards_stale_playback(monkeypatch, transition):
             frames=LatestHeadsetFrames(fps=10),
             display_fps=1000,
             overlap_playback=True,
+            dedicated_inference_thread=False,
         )
         manager.socket = object()
         track = server_module.MjpegFrames()
@@ -589,7 +738,9 @@ def test_headset_page_and_offer_boundary(monkeypatch, namespace_package) -> None
         assert not files("cosmos3_h_dreams").joinpath("web/headset.html").is_file()
 
     class FakeManager:
+        gpu_frame_conversion = False
         _ready = asyncio.Event()
+        _profile = None
         runtime_ready = False
         socket = None
         source = None
@@ -604,6 +755,9 @@ def test_headset_page_and_offer_boundary(monkeypatch, namespace_package) -> None
 
         async def reset_video(self) -> None:
             pass
+
+        async def _reset_profile(self, *, connected=False) -> None:
+            assert connected
 
     async def check() -> None:
         manager = FakeManager()

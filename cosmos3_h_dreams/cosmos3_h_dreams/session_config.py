@@ -56,7 +56,9 @@ def load_session_config(path: Path) -> dict[str, Any]:
             "key",
             "display_fps",
             "headset_input_fps",
-            "overlap_playback",
+            "generation_lead_ms",
+            "jaw_open",
+            "jaw_closed",
             "print_actions",
         },
         "headset",
@@ -130,11 +132,25 @@ def load_session_config(path: Path) -> dict[str, Any]:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"headset.{key} must be a path string")
             headset[key] = str(_path(value, base))
-        elif key in {"display_fps", "port"} and type(value) is not int:
-            raise ValueError(f"headset.{key} must be an integer")
-        elif key == "headset_input_fps" and type(value) not in (float, int):
-            raise ValueError("headset.headset_input_fps must be a number")
-        elif key in {"overlap_playback", "print_actions"} and type(value) is not bool:
+        elif key == "port" and (type(value) is not int or not 1 <= value <= 65535):
+            raise ValueError("headset.port must be an integer between 1 and 65535")
+        elif key == "display_fps" and value != "auto" and (
+            type(value) is not int or value <= 0
+        ):
+            raise ValueError("headset.display_fps must be a positive integer or 'auto'")
+        elif key == "headset_input_fps" and value != "auto" and (
+            type(value) not in (float, int) or not isfinite(value) or value <= 0
+        ):
+            raise ValueError("headset.headset_input_fps must be a positive number or 'auto'")
+        elif key == "generation_lead_ms" and value != "auto" and (
+            type(value) not in (float, int) or not isfinite(value) or value < 0
+        ):
+            raise ValueError("headset.generation_lead_ms must be finite and nonnegative or 'auto'")
+        elif key in {"jaw_open", "jaw_closed"} and (
+            type(value) not in (float, int) or not isfinite(value)
+        ):
+            raise ValueError(f"headset.{key} must be a finite number")
+        elif key == "print_actions" and type(value) is not bool:
             raise ValueError(f"headset.{key} must be a boolean")
         elif key == "host" and not isinstance(value, str):
             raise ValueError(f"headset.{key} must be a string")

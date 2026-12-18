@@ -12,9 +12,12 @@ layer stays concurrent and only touches this through :class:`HandModel`.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import math
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -39,6 +42,11 @@ from cosmos3_h_dreams._runtime._patchify import (
     unpatchify_latent,
 )
 from cosmos3_h_dreams._runtime._spec import SPEC
+from cosmos3_h_dreams._runtime._weight_overlay import (
+    install_overlays,
+    mlp_precision,
+    verify_overlay,
+)
 from cosmos3_h_dreams._runtime._taehv2super import (
     TAEHV2SuperChunkDecoder,
     make_taehv2super_chunk_decoder,
@@ -73,6 +81,12 @@ class HandModel:
         fademem_beta: FadeMem power-law age exponent in ``(0, 1]``.
         fademem_merge_selection: Adjacent-pair ranking, ``age`` or latent ``cosine``.
         overlap_cache_update: Write clean K/V back on a side CUDA stream.
+        reuse_cache_rope: Reuse positional factors across FadeMem layers.
+        compile_cache_refresh: Compiled saturated FadeMem refresh.
+        fp8_attention_qo: Quantize generator attention query and output projections.
+        fp8_mlp_layers: Count of leading FP8 generator MLPs; the remainder use NVFP4.
+        fp8_weights: Separate generator-MLP FP8 overlay directory.
+        nvfp4_weights: Separate SM120/SM121 NVFP4 overlay directory.
         compile_denoise: ``torch.compile`` the velocity call.
         compile_denoise_mode: torch.compile mode for that call.
         fixed_shape_cache_fill: Use static masked history while the cache fills.
@@ -107,6 +121,14 @@ class HandModel:
         fademem_beta: float = 0.3,
         fademem_merge_selection: str = "age",
         overlap_cache_update: bool = False,
+        group_fademem_cache: bool = False,
+        reuse_cache_rope: bool = False,
+        compile_cache_refresh: bool = False,
+        attention_variant: str = "default",
+        fp8_mlp_layers: int | None = None,
+        fp8_attention_qo: bool = False,
+        fp8_weights: str | Path | None = None,
+        nvfp4_weights: str | Path | None = None,
         compile_denoise: bool = False,
         compile_denoise_mode: str = "max-autotune-no-cudagraphs",
         fixed_shape_cache_fill: bool = False,
@@ -137,6 +159,10 @@ class HandModel:
         self.fademem_beta = fademem_beta
         self.fademem_merge_selection = fademem_merge_selection
         self.overlap_cache_update = bool(overlap_cache_update)
+        self.group_fademem_cache = bool(group_fademem_cache)
+        self.reuse_cache_rope = bool(reuse_cache_rope)
+        self.compile_cache_refresh = bool(compile_cache_refresh)
+        self.attention_variant = attention_variant
         self.compile_denoise = bool(compile_denoise)
         self.compile_denoise_mode = str(compile_denoise_mode)
         self.fixed_shape_cache_fill = bool(fixed_shape_cache_fill)
@@ -162,6 +188,10 @@ class HandModel:
             cache_refresh_mode=self.cache_refresh_mode,
             window_frames=self.window_frames,
             overlap_cache_update=self.overlap_cache_update,
+            group_fademem_cache=self.group_fademem_cache,
+            reuse_cache_rope=self.reuse_cache_rope,
+            compile_cache_refresh=self.compile_cache_refresh,
+            attention_variant=self.attention_variant,
             compile_denoise=self.compile_denoise,
             fixed_shape_cache_fill=self.fixed_shape_cache_fill,
             valid_length_cache_attention=self.valid_length_cache_attention,
@@ -178,14 +208,83 @@ class HandModel:
         self.height = _agibot.CONTENT_HEIGHT
         self.patch = SPEC.vfm.latent_patch_size
 
+        precision = mlp_precision(fp8_weights, nvfp4_weights, fp8_mlp_layers)
         source = ensure_checkpoint(
             resolve_checkpoint_source(checkpoint), credential_path=credential_path
         )
-        self.net = load_exported_checkpoint(
-            source,
-            device=device,
-            credential_path=resolve_credential_path(credential_path),
-        ).eval()
+        selected = []
+        if fp8_weights is not None and fp8_mlp_layers != 0:
+            from cosmos3_h_dreams._runtime import _fp8
+
+            selected.append((_fp8, Path(fp8_weights)))
+        if nvfp4_weights is not None and fp8_mlp_layers != SPEC.llm.num_layers:
+            from cosmos3_h_dreams._runtime import _nvfp4
+
+            selected.append((_nvfp4, Path(nvfp4_weights)))
+        for backend, _ in selected:
+            backend.preflight(device)
+
+        def verify_selected():
+            overlays = []
+            source_sha256 = None
+            for backend, path in selected:
+                manifest = verify_overlay(
+                    Path(source),
+                    path,
+                    backend.RECIPE,
+                    verified_source_sha256=source_sha256,
+                )
+                source_sha256 = manifest["source_sha256"]
+                overlays.append((backend, path, manifest))
+            return overlays
+
+        if fp8_attention_qo:
+            from cosmos3_h_dreams._runtime import _fp8
+
+            _fp8.preflight(device)
+
+        def load_model(load_device: str):
+            net = load_exported_checkpoint(
+                source,
+                device=load_device,
+                credential_path=resolve_credential_path(credential_path),
+            ).eval()
+            overlays = verification.result() if verification is not None else []
+            # Quantizing attention first frees VRAM for the staged MLPs.
+            if fp8_attention_qo and load_device == device:
+                _fp8.quantize_attention_qo(net)
+            info = install_overlays(net, overlays, fp8_mlp_layers) if overlays else None
+            return net, info
+
+        # Load the model onto the device, but if the device is out of memory, retry on the host.
+        # At the end, move the model to the device
+        # Sometimes the model can be too big for the device at the original quantization, but other quantizations fit.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            verification = worker.submit(verify_selected) if selected else None
+            retry_on_cpu = False
+            try:
+                self.net, self.quantization_info = load_model(device)
+            except torch.cuda.OutOfMemoryError:
+                if not selected or torch.device(device).type != "cuda":
+                    raise
+                retry_on_cpu = True
+
+            # Leave the exception handler so its traceback releases the failed model.
+            if retry_on_cpu:
+                print(
+                    "[cosmos3-h-dreams] CUDA out of memory, retrying overlays in system RAM",
+                    flush=True,
+                )
+                self.net, self.quantization_info = load_model("cpu")
+                self.net.to(device)
+                if fp8_attention_qo:
+                    _fp8.quantize_attention_qo(self.net)
+
+        if selected:
+            print(
+                f"[cosmos3-h-dreams] {precision} enabled: {self.quantization_info}",
+                flush=True,
+            )
         if not getattr(self.net.config, "action_gen", False):
             raise SystemExit(
                 "checkpoint has no action pathway; the hand demo needs the AgiBot "
@@ -263,6 +362,10 @@ class HandModel:
             fademem_merge_selection=self.fademem_merge_selection,
             cache_refresh_mode=self.cache_refresh_mode,
             overlap_cache_update=self.overlap_cache_update,
+            group_fademem_cache=self.group_fademem_cache,
+            reuse_cache_rope=self.reuse_cache_rope,
+            compile_cache_refresh=self.compile_cache_refresh,
+            attention_variant=self.attention_variant,
             compile_denoise=self.compile_denoise,
             compile_denoise_mode=self.compile_denoise_mode,
             fixed_shape_cache_fill=self.fixed_shape_cache_fill,

@@ -23,6 +23,62 @@ let quad = null;
 let statusQuad = null;
 let resetHeldSince = null;
 let resetSent = false;
+let profile = null;
+let profileFramebuffer = null;
+
+function flushDraws(clock) {
+  send({ type: "profile_draws", epoch: profile.epoch, draws: profile.draws, clock });
+  profile.draws = [];
+  profile.lastFlush = performance.now();
+}
+
+function syncProfileClock() {
+  profile.lastSync = performance.now();
+  send({ type: "profile_clock", epoch: profile.epoch, sent: profile.lastSync / 1000 });
+}
+
+function decodeFrameMarker(pixels) {
+  const bytes = new Uint8Array(6);
+  for (let i = 0; i < 48; i++) {
+    const x = (i % 8) * 8 + 4, y = Math.floor(i / 8) * 8 + 4;
+    const value = pixels[(y * 64 + x) * 4];
+    if (value > 63 && value < 192) return null;
+    bytes[i >> 3] = (bytes[i >> 3] << 1) | Number(value >= 192);
+  }
+  let crc = 0;
+  for (const byte of bytes.subarray(0, 5)) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i++)
+      crc = ((crc << 1) ^ (crc & 0x80 ? 0x07 : 0)) & 0xff;
+  }
+  if (bytes[0] !== 0xd3 || crc !== bytes[5]) return null;
+  return new DataView(bytes.buffer).getUint32(1);
+}
+
+function profileDraw(drawAt, layer) {
+  if (drawAt !== null) {
+    let frameId = null;
+    const [width, height] = quad.frameSize;
+    if (width >= 64 && height >= 48) {
+      profileFramebuffer ??= gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, profileFramebuffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, quad.texture, 0);
+      // HTML image uploads place their first row at texture y=0 by default.
+      profile.pixels.fill(0);
+      gl.readPixels(0, 0, 64, 48, gl.RGBA, gl.UNSIGNED_BYTE, profile.pixels);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      frameId = decodeFrameMarker(profile.pixels);
+    }
+    profile.draws.push([frameId, drawAt / 1000]);
+  }
+  const now = performance.now();
+  if (profile.draws.length >= 128 || now - profile.lastFlush >= 250) flushDraws();
+  if (now - profile.lastSync >= 2000) syncProfileClock();
+  if (!profile.browserSent) {
+    send({ type: "profile_browser", epoch: profile.epoch, xr_display_hz: xrSession.frameRate ?? null });
+    profile.browserSent = true;
+  }
+}
 
 function show(message) { status.textContent = message; }
 async function refreshModelStatus() {
@@ -39,11 +95,14 @@ async function refreshModelStatus() {
   }
 }
 function send(payload) {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+  if (socket?.readyState !== WebSocket.OPEN) return;
+  // Sample a fresh pose on the next XR frame when the outgoing queue drains.
+  if (payload.type === "xr_frame" && socket.bufferedAmount > 0) return;
+  socket.send(JSON.stringify(payload));
 }
 
 function connectVideo() {
-  video.src = `/video?t=${Date.now()}`;
+  video.src = `/video?eager=1&t=${Date.now()}`;
   video.onerror = () => show("Video connection lost · Reconnect the page");
   show("Controller: connected · Video: MJPEG");
 }
@@ -59,9 +118,20 @@ function connect() {
     try {
       const message = JSON.parse(event.data);
       if (message.type === "error") show(message.message);
+      if (message.type === "profile_start") {
+        profile = {
+          epoch: message.epoch, draws: [], sampleId: 0,
+          pixels: new Uint8Array(64 * 48 * 4),
+          lastFlush: performance.now(), browserSent: false,
+        };
+        syncProfileClock();
+      }
+      if (message.type === "profile_clock" && profile?.epoch === message.epoch)
+        flushDraws([message.sent, performance.now() / 1000]);
     } catch (_) { /* Ignore malformed diagnostics. */ }
   };
   socket.onclose = () => {
+    profile = null;
     show("Connection lost · Reconnecting…");
     video.removeAttribute("src");
     setTimeout(connect, 1000);
@@ -117,11 +187,15 @@ function makeQuad() {
 }
 
 function renderVideo(viewer, layer) {
-  if (!viewer || !quad) return;
+  if (!viewer || !quad) return null;
+  let drawAt = null;
   const hasFrame = video.naturalWidth > 0;
   if (hasFrame) {
     gl.bindTexture(gl.TEXTURE_2D, quad.texture);
-    try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video); }
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      if (profile) quad.frameSize = [video.naturalWidth, video.naturalHeight];
+    }
     catch (_) { /* Keep the previous frame during a decoder transition. */ }
   }
   const ahead = new Float32Array([1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, -1.2, 1]);
@@ -161,8 +235,11 @@ function renderVideo(viewer, layer) {
       gl.uniformMatrix4fv(item.transform, false,
         matMul(view.projectionMatrix, matMul(view.transform.inverse.matrix, transform)));
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      if (profile && item === quad && quad.frameSize && drawAt === null)
+        drawAt = performance.now();
     }
   }
+  return drawAt;
 }
 
 function readController(source, frame) {
@@ -189,16 +266,22 @@ function onFrame(t, frame) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
   gl.clearColor(0, 0, 0, 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  renderVideo(frame.getViewerPose(xrSpace), layer);
+  const drawAt = renderVideo(frame.getViewerPose(xrSpace), layer);
 
   const controllers = {};
+  const captureNs = profile ? Math.round(performance.now() * 1e6) : null;
   for (const source of xrSession.inputSources) {
     if (source.handedness !== "left" && source.handedness !== "right") continue;
     const reading = readController(source, frame);
     if (reading) controllers[source.handedness] = reading;
   }
-  if (controllers.left || controllers.right)
-    send({ type: "xr_frame", t_client: t, controllers });
+  if (controllers.left || controllers.right) {
+    const payload = { type: "xr_frame", t_client: t, controllers };
+    if (profile) Object.assign(payload, { epoch: profile.epoch,
+      profile_sample_id: ++profile.sampleId, profile_capture_ns: captureNs });
+    send(payload);
+  }
+  if (profile) profileDraw(drawAt, layer);
 
   const b = controllers.right?.buttons?.[5]?.p;
   if (b) {
@@ -230,6 +313,8 @@ async function enterVr() {
     xrSession = nextSession;
     nextSession.addEventListener("end", () => {
       xrSession = null; xrSpace = null; gl = null; quad = null;
+      profileFramebuffer = null;
+      if (profile) flushDraws();
       statusQuad = null;
       enterButton.textContent = "Enter VR";
     });

@@ -22,7 +22,7 @@ async function refreshModelStatus() {
 video.onplaying = () => { status.textContent = "Live headset video"; };
 
 function connect() {
-  video.src = `/video?t=${Date.now()}`;
+  video.src = `/video?eager=1&t=${Date.now()}`;
   status.textContent = "Live view · Waiting for headset frames…";
   video.onerror = () => {
     status.textContent = "Video connection lost · Reconnecting…";

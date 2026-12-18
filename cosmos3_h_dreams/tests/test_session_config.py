@@ -62,12 +62,98 @@ def test_yaml_paths_and_scene_defaults(tmp_path, monkeypatch):
     assert all(config.fps == 12 for config in application.scenes.values())
 
 
+@pytest.mark.parametrize("precision", ["fp8", "nvfp4"])
+def test_precision_overlay_yaml_and_cli_override(tmp_path, monkeypatch, precision):
+    path, data = _session_file(tmp_path)
+    monkeypatch.setattr(session_config_module, "REPO_ROOT", tmp_path)
+    key = precision + "_weights"
+    (tmp_path / "overlay").mkdir()
+    data["runtime"].update(device="cuda:0", precision=precision, **{key: "overlay"})
+    path.write_text(yaml.safe_dump(data))
+
+    application = Cosmos3HDreamsApplication()
+    application.init(["--session-config", str(path), "--headset"])
+    assert all(
+        getattr(scene, "active_" + key) == tmp_path / "overlay"
+        and scene.fp8_attention_qo
+        for scene in application.scenes.values()
+    )
+
+    # Switching to bf16 via CLI cleanly ignores overlay paths in YAML
+    application = Cosmos3HDreamsApplication()
+    application.init(["--session-config", str(path), "--headset", "--precision", "bf16"])
+    assert all(
+        scene.active_fp8_weights is None
+        and scene.active_nvfp4_weights is None
+        and not scene.fp8_attention_qo
+        for scene in application.scenes.values()
+    )
+
+    # Switching to the other precision without its weights fails fast
+    other = "fp8" if precision == "nvfp4" else "nvfp4"
+    with pytest.raises(ValueError, match=f"requires --{other}-weights"):
+        application.init(["--session-config", str(path), "--headset", "--precision", other])
+
+
+def test_fp8_mlp_layer_count_yaml_and_cli(tmp_path, monkeypatch):
+    path, data = _session_file(tmp_path)
+    monkeypatch.setattr(session_config_module, "REPO_ROOT", tmp_path)
+    (tmp_path / "fp8").mkdir()
+    (tmp_path / "nvfp4").mkdir()
+    data["runtime"].update(
+        device="cuda:0", precision="hybrid", fp8_weights="fp8", nvfp4_weights="nvfp4"
+    )
+    path.write_text(yaml.safe_dump(data))
+
+    app = Cosmos3HDreamsApplication()
+    for flags, count in [
+        ([], 12),
+        (["--fp8-mlp-layers", "7"], 7),
+        (["--fp8-mlp-layers", "0"], 0),
+        (["--fp8-mlp-layers", "36"], 36),
+    ]:
+        app.init(["--session-config", str(path), "--headset", *flags])
+        assert all(scene.active_fp8_mlp_layers == count for scene in app.scenes.values())
+
+    for invalid in ("-1", "37"):
+        with pytest.raises(ValueError, match="between 0 and 36"):
+            app.init(["--session-config", str(path), "--headset", "--fp8-mlp-layers", invalid])
+
+
+def test_cache_and_attention_are_configurable_via_yaml(tmp_path, monkeypatch):
+    path, data = _session_file(tmp_path)
+    monkeypatch.setattr(session_config_module, "REPO_ROOT", tmp_path)
+    data["runtime"].update(
+        preset="realtime-2step",
+        device="cuda:0",
+        fademem_slots=10,
+        fademem_beta=0.4,
+        fademem_merge_selection="age",
+        attention_variant="cudnn",
+    )
+    path.write_text(yaml.safe_dump(data))
+    application = Cosmos3HDreamsApplication()
+    application.init(["--session-config", str(path), "--headset"])
+    for scene in application.scenes.values():
+        assert scene.cache_mode == "fademem"
+        assert scene.fademem_slots == 10
+        assert scene.fademem_beta == 0.4
+        assert scene.fademem_merge_selection == "age"
+        assert scene.compile_cache_refresh
+        assert scene.effective_attention_variant == "cudnn"
+
+
 @pytest.mark.parametrize(
     "change, match",
     [
         (lambda data: data["runtime"].update(chonk_size=2), "unknown runtime"),
         (lambda data: data["headset"].update(preset=23), "preset must"),
         (lambda data: data["headset"].update(display_fps=True), "integer"),
+        (lambda data: data["headset"].update(display_fps=0), "positive"),
+        (lambda data: data["headset"].update(port=70000), "port"),
+        (lambda data: data["headset"].update(generation_lead_ms=-1), "nonnegative"),
+        (lambda data: data["headset"].update(jaw_open="bad"), "finite number"),
+        (lambda data: data["headset"].update(print_actions=1), "boolean"),
         (lambda data: data["headset"].update(video_transport="mjpeg"), "unknown headset"),
         (lambda data: data["scenes"].append(dict(data["scenes"][0])), "unique"),
         (lambda data: data["scenes"][0].update(height=288), "unknown scene"),
@@ -84,7 +170,9 @@ def test_yaml_rejects_invalid_schema(tmp_path, change, match):
 
 
 def test_both_yaml_presets_and_cli_overrides(tmp_path, monkeypatch):
-    path, _ = _session_file(tmp_path)
+    path, data = _session_file(tmp_path)
+    data["headset"].update(generation_lead_ms=300, jaw_open=0.8, jaw_closed=-1.5)
+    path.write_text(yaml.safe_dump(data))
     monkeypatch.setattr(session_config_module, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(
         sys,
@@ -94,11 +182,13 @@ def test_both_yaml_presets_and_cli_overrides(tmp_path, monkeypatch):
             "--session-config",
             str(path),
             "--config",
-            "wan-taehv-chunk2-2steps-fademem-compile",
+            "realtime-2step",
             "--headset-config",
-            "headset-base",
+            "headset-20fps",
             "--display-fps",
             "17",
+            "--generation-lead-ms",
+            "250",
             "--fps",
             "12",
         ],
@@ -120,6 +210,11 @@ def test_both_yaml_presets_and_cli_overrides(tmp_path, monkeypatch):
     (manager,) = managers
     assert certificates == [(str(tmp_path / "cert.pem"), str(tmp_path / "key.pem"))]
     assert manager.display_fps == 17
+    assert manager.deadline_pacing and manager.generation_lead_ms == 250
+    assert manager._inference_executor is not None
+    assert manager.session.profile_launch["dedicated_inference_thread"]
+    assert manager.session.profile_launch["jaw_open"] == pytest.approx(0.8)
+    assert manager.session.profile_launch["jaw_closed"] == pytest.approx(-1.5)
     assert manager.frames._period_ns == round(1e9 / 30)
     assert all(
         config.fps == 12 and config.chunk_size == 2
@@ -133,7 +228,12 @@ def test_switch_keeps_model_changes_domain_and_recalibrates(tmp_path, monkeypatc
     frame = tmp_path / "frame.png"
     frame.touch()
     config = Cosmos3HDreamsConfig(
-        checkpoint="model.pt", initial_frame=frame, prompt="A", device="cpu"
+        checkpoint="model.pt",
+        initial_frame=frame,
+        prompt="A",
+        device="cpu",
+        cache_mode="cat",
+        compile_denoise=False,
     )
     calls = []
     rollout = SimpleNamespace(
@@ -218,7 +318,7 @@ def test_switch_discards_inflight_output_and_flushes_video():
 
         manager = HeadsetServer(
             session=SimpleNamespace(
-                config=SimpleNamespace(fps=10),
+                config=SimpleNamespace(fps=10, profile=False),
                 next_step_requirements=lambda: SimpleNamespace(input_frame_count=1),
                 step=step,
                 switch_scene=switch,
@@ -313,3 +413,89 @@ def test_initial_frame_wildcards_mix_with_explicit_scenes_and_reject_duplicates(
     path.write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError, match="unique"):
         load_session_config(path)
+
+
+@pytest.mark.parametrize(
+    "filename, expected_steps, expected_headset_preset",
+    [
+        ("real_time_2steps.yaml", 2, "headset-auto"),
+        ("real_time_4steps.yaml", 4, "headset-auto"),
+    ],
+)
+def test_bundled_session_configs_load_cleanly(
+    monkeypatch, filename, expected_steps, expected_headset_preset
+):
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr(session_config_module, "REPO_ROOT", repo_root)
+    path = repo_root / "cosmos3_h_dreams" / "configs" / filename
+    loaded = load_session_config(path)
+    assert loaded["headset"]["preset"] == expected_headset_preset
+    app = Cosmos3HDreamsApplication()
+    app.init(["--session-config", str(path), "--headset"])
+    cfg = app.create_session().config
+    assert cfg.denoise_steps == expected_steps
+    assert cfg.cache_mode == "fademem"
+    assert cfg.compile_denoise and cfg.compile_cache_refresh
+
+
+def test_yaml_accepts_auto_headset_timing_values(tmp_path):
+    path, data = _session_file(tmp_path)
+    data["headset"].update(
+        preset="headset-auto",
+        display_fps="auto",
+        headset_input_fps="auto",
+        generation_lead_ms="auto",
+    )
+    path.write_text(yaml.safe_dump(data))
+    loaded = load_session_config(path)
+    assert loaded["headset"]["display_fps"] == "auto"
+    assert loaded["headset"]["headset_input_fps"] == "auto"
+    assert loaded["headset"]["generation_lead_ms"] == "auto"
+
+
+def test_bundled_hybrid_session_config_loads_and_allows_cli_preset_override(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr(session_config_module, "REPO_ROOT", repo_root)
+    path = repo_root / "cosmos3_h_dreams" / "configs" / "real_time_4steps_first12fp8.yaml"
+    loaded = load_session_config(path)
+    assert loaded["runtime"]["preset"] == "realtime-4step-hybrid"
+    assert "precision" not in loaded["runtime"]
+    assert loaded["headset"]["preset"] == "headset-auto"
+
+    fp8_dir = tmp_path / "fp8"
+    nvfp4_dir = tmp_path / "nvfp4"
+    fp8_dir.mkdir()
+    nvfp4_dir.mkdir()
+    app = Cosmos3HDreamsApplication()
+    app.init(
+        [
+            "--session-config",
+            str(path),
+            "--headset",
+            "--fp8-weights",
+            str(fp8_dir),
+            "--nvfp4-weights",
+            str(nvfp4_dir),
+        ]
+    )
+    cfg = app.create_session().config
+    assert cfg.denoise_steps == 4
+    assert cfg.precision == "hybrid"
+    assert cfg.active_fp8_mlp_layers == 12
+    assert cfg.fp8_attention_qo
+
+    # Overriding --config on the CLI switches precision cleanly back to BF16.
+    override_app = Cosmos3HDreamsApplication()
+    override_app.init(
+        ["--session-config", str(path), "--config", "realtime-4step", "--headset"]
+    )
+    override_cfg = override_app.create_session().config
+    assert override_cfg.precision == "bf16"
+    assert override_cfg.active_fp8_weights is None
+    assert override_cfg.active_nvfp4_weights is None
