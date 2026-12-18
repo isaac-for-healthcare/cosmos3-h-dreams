@@ -82,11 +82,11 @@ class HandModel:
         fademem_merge_selection: Adjacent-pair ranking, ``age`` or latent ``cosine``.
         overlap_cache_update: Write clean K/V back on a side CUDA stream.
         reuse_cache_rope: Reuse positional factors across FadeMem layers.
-        compile_cache_refresh: Experimental compiled saturated FadeMem refresh.
+        compile_cache_refresh: Compiled saturated FadeMem refresh.
         fp8_attention_qo: Quantize generator attention query and output projections.
         fp8_mlp_layers: Count of leading FP8 generator MLPs; the remainder use NVFP4.
-        fp8_weights: Experimental, separate generator-MLP FP8 overlay directory.
-        nvfp4_weights: Experimental, separate SM120 NVFP4 overlay directory.
+        fp8_weights: Separate generator-MLP FP8 overlay directory.
+        nvfp4_weights: Separate SM120/SM121 NVFP4 overlay directory.
         compile_denoise: ``torch.compile`` the velocity call.
         compile_denoise_mode: torch.compile mode for that call.
         fixed_shape_cache_fill: Use static masked history while the cache fills.
@@ -229,29 +229,62 @@ class HandModel:
             source_sha256 = None
             for backend, path in selected:
                 manifest = verify_overlay(
-                    Path(source), path, backend.RECIPE, verified_source_sha256=source_sha256
+                    Path(source),
+                    path,
+                    backend.RECIPE,
+                    verified_source_sha256=source_sha256,
                 )
                 source_sha256 = manifest["source_sha256"]
                 overlays.append((backend, path, manifest))
             return overlays
 
-        # Only CPU verification runs in the worker. Load on the calling CUDA
-        # thread and join before applying any overlay or publishing the model.
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            verification = worker.submit(verify_selected) if selected else None
-            self.net = load_exported_checkpoint(
-                source, device=device, credential_path=resolve_credential_path(credential_path)
-            ).eval()
-            overlays = verification.result() if verification is not None else []
         if fp8_attention_qo:
             from cosmos3_h_dreams._runtime import _fp8
 
             _fp8.preflight(device)
-            _fp8.quantize_attention_qo(self.net)
 
-        self.quantization_info = install_overlays(self.net, overlays, fp8_mlp_layers) if overlays else None
-        if overlays:
-            print(f"[cosmos3-h-dreams] Experimental {precision} enabled: {self.quantization_info}", flush=True)
+        def load_model(load_device: str):
+            net = load_exported_checkpoint(
+                source,
+                device=load_device,
+                credential_path=resolve_credential_path(credential_path),
+            ).eval()
+            overlays = verification.result() if verification is not None else []
+            # Quantizing attention first frees VRAM for the staged MLPs.
+            if fp8_attention_qo and load_device == device:
+                _fp8.quantize_attention_qo(net)
+            info = install_overlays(net, overlays, fp8_mlp_layers) if overlays else None
+            return net, info
+
+        # Load the model onto the device, but if the device is out of memory, retry on the host.
+        # At the end, move the model to the device
+        # Sometimes the model can be too big for the device at the original quantization, but other quantizations fit.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            verification = worker.submit(verify_selected) if selected else None
+            retry_on_cpu = False
+            try:
+                self.net, self.quantization_info = load_model(device)
+            except torch.cuda.OutOfMemoryError:
+                if not selected or torch.device(device).type != "cuda":
+                    raise
+                retry_on_cpu = True
+
+            # Leave the exception handler so its traceback releases the failed model.
+            if retry_on_cpu:
+                print(
+                    "[cosmos3-h-dreams] CUDA out of memory, retrying overlays in system RAM",
+                    flush=True,
+                )
+                self.net, self.quantization_info = load_model("cpu")
+                self.net.to(device)
+                if fp8_attention_qo:
+                    _fp8.quantize_attention_qo(self.net)
+
+        if selected:
+            print(
+                f"[cosmos3-h-dreams] {precision} enabled: {self.quantization_info}",
+                flush=True,
+            )
         if not getattr(self.net.config, "action_gen", False):
             raise SystemExit(
                 "checkpoint has no action pathway; the hand demo needs the AgiBot "

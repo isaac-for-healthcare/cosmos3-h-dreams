@@ -6,14 +6,19 @@
 import hashlib
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
 
-from cosmos3_h_dreams._runtime import _fp8, _nvfp4
-from cosmos3_h_dreams._runtime._weight_overlay import PROJECTIONS, install_overlays, verify_overlay
+from cosmos3_h_dreams._runtime import _fp8, _hand_model, _nvfp4, checkpoint_load
+from cosmos3_h_dreams._runtime._weight_overlay import (
+    PROJECTIONS,
+    install_overlays,
+    verify_overlay,
+)
 
 pytestmark = pytest.mark.ci_cpu
 
@@ -36,6 +41,48 @@ def _layer():
     for name in PROJECTIONS:
         mlp.add_module(name, nn.Linear(128, 128, bias=False, dtype=torch.bfloat16))
     return SimpleNamespace(gen=SimpleNamespace(mlp=mlp))
+
+
+@pytest.mark.parametrize("failure", [None, "checkpoint", "overlay", "invalid"])
+def test_cuda_first_overlay_loading(tmp_path, monkeypatch, failure):
+    gpu, cpu = Mock(), Mock()
+    gpu.eval.return_value = gpu
+    cpu.eval.return_value = cpu
+    oom = torch.cuda.OutOfMemoryError
+    load = Mock(side_effect=[oom() if failure == "checkpoint" else gpu, cpu])
+    verify = Mock(return_value={"source_sha256": "test"})
+    install = Mock(side_effect=[oom(), {}] if failure == "overlay" else [{}])
+    attention = Mock()
+    monkeypatch.setattr(checkpoint_load, "load_exported_checkpoint", load)
+    monkeypatch.setattr(_fp8, "preflight", lambda device: None)
+    monkeypatch.setattr(_fp8, "quantize_attention_qo", attention)
+    monkeypatch.setattr(_hand_model, "verify_overlay", verify)
+    monkeypatch.setattr(_hand_model, "install_overlays", install)
+    monkeypatch.setattr(_hand_model, "make_wan22_encode_fn", lambda device: None)
+    monkeypatch.setattr(_hand_model.HandModel, "_new_chunk_decoder", lambda self: None)
+
+    args = dict(
+        checkpoint="model.pt",
+        device="cuda:1",
+        fp8_weights=tmp_path,
+        fp8_attention_qo=True,
+    )
+    if failure == "invalid":
+        install.side_effect = ValueError("invalid scale")
+        with pytest.raises(ValueError, match="invalid scale"):
+            _hand_model.HandModel(**args)
+        load.assert_called_once()
+        return
+
+    model = _hand_model.HandModel(**args)
+    verify.assert_called_once()
+    devices = [call.kwargs["device"] for call in load.call_args_list]
+    assert devices == (["cuda:1", "cpu"] if failure else ["cuda:1"])
+    assert model.net is (cpu if failure else gpu)
+    assert install.call_args.args[0] is model.net
+    attention.assert_called_with(model.net)
+    if failure:
+        cpu.to.assert_called_once_with("cuda:1")
 
 
 @pytest.mark.parametrize("backend", [_fp8, _nvfp4])
@@ -85,6 +132,7 @@ def test_overlay_verification_and_atomic_install(tmp_path, backend):
     assert install_overlays(net, [(backend, tmp_path, manifest)])["linears"] == 6
     assert all(layer.gen.mlp is not old for layer, old in zip(layers, originals))
 
+
 @pytest.mark.parametrize("count", [1, 12, 24, 35])
 def test_fp8_prefix_uses_matching_shards_and_installs_atomically(tmp_path, count):
     net = SimpleNamespace(layers=[_layer() for _ in range(36)])
@@ -92,12 +140,18 @@ def test_fp8_prefix_uses_matching_shards_and_installs_atomically(tmp_path, count
     overlays = []
     shapes = {name: [128, 128] for name in PROJECTIONS}
     for backend, directory, indices in (
-        (_fp8, "fp8", range(count)), (_nvfp4, "nvfp4", range(count, 36))
+        (_fp8, "fp8", range(count)),
+        (_nvfp4, "nvfp4", range(count, 36)),
     ):
         overlay = tmp_path / directory
         overlay.mkdir()
-        shards = [dict(file=f"layer-{i:03d}.safetensors", layer=i, shapes=shapes) for i in range(36)]
-        manifest = dict(recipe=backend.RECIPE, shards=shards, source_sha256="test-digest")
+        shards = [
+            dict(file=f"layer-{i:03d}.safetensors", layer=i, shapes=shapes)
+            for i in range(36)
+        ]
+        manifest = dict(
+            recipe=backend.RECIPE, shards=shards, source_sha256="test-digest"
+        )
         overlays.append((backend, overlay, manifest))
         for i in indices:
             tensors = _shard_tensors(backend)
@@ -112,12 +166,12 @@ def test_fp8_prefix_uses_matching_shards_and_installs_atomically(tmp_path, count
     save_file(tensors, overlay / shards[35]["file"])
     report = install_overlays(net, overlays, count)
     assert report["mlps"] == 36 and report["linears"] == 108
-    assert [part["mlps"] for part in report["overlays"]] == [count, 36-count]
+    assert [part["mlps"] for part in report["overlays"]] == [count, 36 - count]
     for i, layer in enumerate(net.layers):
         new = layer.gen.mlp
         if i < count:
             assert isinstance(new, _fp8.FP8SwiGLU)
-            assert new.gate_up.weight_scale.flatten()[0].item() == i+1
+            assert new.gate_up.weight_scale.flatten()[0].item() == i + 1
         else:
             assert isinstance(new, _nvfp4.NVFP4SwiGLU)
-            assert new.gate_proj.global_scale.item() == i+1
+            assert new.gate_proj.global_scale.item() == i + 1

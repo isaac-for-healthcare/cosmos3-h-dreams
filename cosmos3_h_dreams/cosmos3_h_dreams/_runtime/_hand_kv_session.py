@@ -191,7 +191,9 @@ def validate_cache_options(
     if attention_variant.startswith("refresh-split") and not compile_cache_refresh:
         raise ValueError("split refresh attention requires compile_cache_refresh=True")
     if attention_variant == "refresh-split-gqa" and not sdpa_supports_native_gqa():
-        raise ValueError("refresh-split-gqa requires PyTorch SDPA with native GQA support")
+        raise ValueError(
+            "refresh-split-gqa requires PyTorch SDPA with native GQA support"
+        )
     if group_fademem_cache and cache_mode != "fademem":
         raise ValueError("group_fademem_cache requires cache_mode='fademem'")
     if reuse_cache_rope and cache_mode != "fademem":
@@ -248,7 +250,7 @@ class HandKVSession:
             the frames can be decoded while the cache catches up. Requires
             ``cache_mode="block"`` or ``"fademem"``; a no-op off CUDA.
         reuse_cache_rope: Reuse positional factors across FadeMem layers.
-        compile_cache_refresh: Experimental, default-off compilation of stateless
+        compile_cache_refresh: Default-off compilation of stateless
             refresh layers once FadeMem is full. Cache fill and mutation stay
             eager. Requires CUDA and ``compile_denoise`` for hidden warmup.
         compile_denoise: ``torch.compile`` one velocity evaluation. Requires
@@ -367,7 +369,11 @@ class HandKVSession:
         self.native_gqa_attention = bool(
             native_gqa_attention and sdpa_supports_native_gqa()
         )
-        self.sdpa_backend = "cudnn" if attention_variant == "cudnn" else normalize_sdpa_backend(sdpa_backend)
+        self.sdpa_backend = (
+            "cudnn"
+            if attention_variant == "cudnn"
+            else normalize_sdpa_backend(sdpa_backend)
+        )
         self.last_timing: dict[str, float] = {}
 
         self.cache_mode = str(cache_mode)
@@ -417,12 +423,17 @@ class HandKVSession:
 
             if self.group_fademem_cache:
                 self._compiled_final_kv = torch.compile(
-                    _MoTLayer.gen_cache_kv, fullgraph=True, dynamic=False, mode="default"
+                    _MoTLayer.gen_cache_kv,
+                    fullgraph=True,
+                    dynamic=False,
+                    mode="default",
                 )
             # Compile only stateless tensor work. Default mode does not own CUDA
             # graphs; cache mutation and side-stream ordering remain eager.
             self._compiled_refresh_layer = torch.compile(
-                bind_compiled_sdpa_backend(_MoTLayer.gen_compute_with_kv, self.sdpa_backend),
+                bind_compiled_sdpa_backend(
+                    _MoTLayer.gen_compute_with_kv, self.sdpa_backend
+                ),
                 fullgraph=True,
                 dynamic=False,
                 mode="default",
@@ -865,7 +876,12 @@ class HandKVSession:
         return h
 
     def _submit_refresh(
-        self, start: int, clean_vision: Tensor, action: Tensor, n_frames: int, timing=None
+        self,
+        start: int,
+        clean_vision: Tensor,
+        action: Tensor,
+        n_frames: int,
+        timing=None,
     ) -> float:
         """Run the clean K/V write-back, on a side stream when one is configured.
 
@@ -938,10 +954,14 @@ class HandKVSession:
                 if self.fademem.memory.count == self.fademem.memory.capacity
                 else None
             )
-            split = compiled_layer is not None and self.attention_variant.startswith("refresh-split")
+            split = compiled_layer is not None and self.attention_variant.startswith(
+                "refresh-split"
+            )
             block = self._per_frame_tokens if split else None
             within = None if split else self._causal_within(n_frames)
-            native_gqa = self.native_gqa_attention or (split and self.attention_variant == "refresh-split-gqa")
+            native_gqa = self.native_gqa_attention or (
+                split and self.attention_variant == "refresh-split-gqa"
+            )
             layers = self._layer_list()
             with sdpa_kernel_context(torch, self.sdpa_backend):
                 for layer, (text_k, text_v), (hist_k, hist_v) in zip(
@@ -980,9 +1000,11 @@ class HandKVSession:
                 start,
                 positions,
                 committed,
-                descriptors=clean_vision.reshape(n_frames, -1)
-                if self.fademem.memory.merge_selection == "cosine"
-                else None,
+                descriptors=(
+                    clean_vision.reshape(n_frames, -1)
+                    if self.fademem.memory.merge_selection == "cosine"
+                    else None
+                ),
             )
             return
         assert self.stream_cache is not None
@@ -1153,7 +1175,9 @@ class HandKVSession:
             torch.cuda.synchronize(self.device)
 
     @torch.no_grad()
-    def step(self, action_chunk: Tensor, *, profile: bool = False, timing=None) -> list[Tensor]:
+    def step(
+        self, action_chunk: Tensor, *, profile: bool = False, timing=None
+    ) -> list[Tensor]:
         """Denoise up to ``chunk_size`` frames driven by ``action_chunk``.
 
         Args:
@@ -1359,9 +1383,11 @@ class HandKVSession:
                 history_k,
                 history_v,
                 self.fademem.mask if compiled_masked_fill_active else None,
-                self.fademem.valid_length
-                if self.valid_length_cache_attention
-                else None,
+                (
+                    self.fademem.valid_length
+                    if self.valid_length_cache_attention
+                    else None
+                ),
             )
             compiled_valid_length_active = self.valid_length_cache_attention
         clean = fixed_step_denoise(
@@ -1380,7 +1406,9 @@ class HandKVSession:
         clean_tokens = self._to_tokens(clean.detach())
         cache_submit_s = 0.0
         if self.cache_mode in {"block", "fademem"}:
-            cache_submit_s = self._submit_refresh(start, clean_tokens, actions, frames, timing)
+            cache_submit_s = self._submit_refresh(
+                start, clean_tokens, actions, frames, timing
+            )
         else:
             with timing.stage("cache_refresh") if timing else nullcontext():
                 self._seed_chunk_cat(start, clean_tokens, actions, frames)

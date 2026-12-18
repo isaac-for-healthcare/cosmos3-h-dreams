@@ -299,10 +299,12 @@ quantized weight overlays for the same model and denoising step count.
 | `nvfp4` | BF16 checkpoint + NVFP4 overlay (`--nvfp4-weights`) |
 | `hybrid` | BF16 checkpoint + both overlays (`--fp8-weights` and `--nvfp4-weights`) |
 
-At startup, the runtime loads the complete model from `--checkpoint`, verifies
-the required overlays against its checksum, replaces the generator MLPs with
-quantized implementations, and automatically enables rowwise FP8 for generator
-attention query and output projections whenever `--precision` is not `bf16`.
+For quantized runs, the runtime first tries to load the BF16 checkpoint and
+install the verified generator MLP overlays on CUDA. If CUDA runs out of
+memory during loading, the runtime retries once in system RAM and transfers
+the assembled model to the GPU. This fallback requires enough RAM for the
+checkpoint and selected overlays. Attention query and output projections
+are quantized to rowwise FP8 on the GPU in both cases.
 
 In `hybrid` mode, `--fp8-mlp-layers N` defaults to `12` (FP8 for layers 0–11,
 NVFP4 for layers 12–35; both `--fp8-weights` and `--nvfp4-weights` directories

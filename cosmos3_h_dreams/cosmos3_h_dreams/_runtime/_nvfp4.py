@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Experimental Blackwell NVFP4 generator MLPs; all other weights stay BF16."""
+"""Blackwell NVFP4 generator MLPs; all other weights stay BF16."""
 
 from pathlib import Path
 
@@ -85,9 +85,7 @@ def preflight(device: str) -> None:
     if not device.startswith("cuda") or not torch.cuda.is_available():
         raise ValueError("NVFP4 requires CUDA")
     if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
-        raise ValueError(
-            "This experimental NVFP4 implementation requires Blackwell SM120 or SM121"
-        )
+        raise ValueError("This NVFP4 implementation requires Blackwell SM120 or SM121")
     try:
         from cosmos3_h_dreams._runtime._nvfp4_kernels import mm, quantize
 

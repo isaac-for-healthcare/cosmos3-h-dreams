@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Manual CUDA probe for the eight-frame experimental cache-refresh option.
+"""Manual CUDA probe for the eight-frame cache-refresh option.
 
 Run each mode in a fresh process on an otherwise idle GPU. Timing ends at
 prepared host uint8 RGB.
@@ -43,7 +43,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--mode", choices=("eager", "compiled"), required=True)
-    parser.add_argument("--attention-variant", choices=ATTENTION_VARIANTS, default="default")
+    parser.add_argument(
+        "--attention-variant", choices=ATTENTION_VARIANTS, default="default"
+    )
     parser.add_argument("--reuse-cache-rope", action="store_true")
     parser.add_argument("--precision", choices=PRECISIONS, default="bf16")
     parser.add_argument("--fp8-mlp-layers", type=int, metavar="N")
@@ -52,34 +54,47 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--frames", type=int, default=512)
-    parser.add_argument("--reference-quality", type=Path,
-                        help="Optional same-mode JSON containing frame_sha256.")
+    parser.add_argument(
+        "--reference-quality",
+        type=Path,
+        help="Optional same-mode JSON containing frame_sha256.",
+    )
     args = parser.parse_args()
     if args.frames < 320 or args.frames % 8:
         parser.error("--frames must be a multiple of eight and at least 320")
-    if args.precision == "bf16" and (args.fp8_weights is not None or args.nvfp4_weights is not None):
-        parser.error("--fp8-weights/--nvfp4-weights require --precision fp8, nvfp4, or hybrid")
+    if args.precision == "bf16" and (
+        args.fp8_weights is not None or args.nvfp4_weights is not None
+    ):
+        parser.error(
+            "--fp8-weights/--nvfp4-weights require --precision fp8, nvfp4, or hybrid"
+        )
     if not torch.cuda.is_available():
         parser.error("This manual probe requires CUDA")
     args.output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(4)
     trajectory_path = Path("assets/example_data/scenes/trajectory.npy")
     trajectory = np.load(trajectory_path, allow_pickle=False)
-    indices = np.resize(np.r_[np.arange(len(trajectory)),
-                             np.arange(len(trajectory) - 2, 0, -1)], args.frames)
+    indices = np.resize(
+        np.r_[np.arange(len(trajectory)), np.arange(len(trajectory) - 2, 0, -1)],
+        args.frames,
+    )
     np.save(args.output / "actions.npy", trajectory[indices])
     np.save(args.output / "static-actions.npy", np.repeat(trajectory[:1], 64, axis=0))
-    config = Cosmos3HDreamsConfig(**{
-        **COSMOS3_H_DREAMS_PRESETS["realtime-4step"],
-        "checkpoint": args.checkpoint, "seed": args.seed,
-        "initial_frame": Path("assets/example_data/scenes/example_frame.png"),
-        "actions": args.output / "actions.npy",
-        "attention_variant": args.attention_variant,
-        "precision": args.precision,
-        "fp8_mlp_layers": args.fp8_mlp_layers,
-        "fp8_weights": args.fp8_weights, "nvfp4_weights": args.nvfp4_weights,
-        "profile": False,
-    })
+    config = Cosmos3HDreamsConfig(
+        **{
+            **COSMOS3_H_DREAMS_PRESETS["realtime-4step"],
+            "checkpoint": args.checkpoint,
+            "seed": args.seed,
+            "initial_frame": Path("assets/example_data/scenes/example_frame.png"),
+            "actions": args.output / "actions.npy",
+            "attention_variant": args.attention_variant,
+            "precision": args.precision,
+            "fp8_mlp_layers": args.fp8_mlp_layers,
+            "fp8_weights": args.fp8_weights,
+            "nvfp4_weights": args.nvfp4_weights,
+            "profile": False,
+        }
+    )
     compiled_refresh = args.mode == "compiled"
     validate_cache_options(
         cache_mode=config.cache_mode,
@@ -116,23 +131,39 @@ def main() -> None:
         "active_fp8_mlp_layers": config.active_fp8_mlp_layers,
     }
     report = dict(
-        completed=False, mode=args.mode, config=report_config,
-        command=sys.argv, source_commit=subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True).strip(),
-        python=platform.python_version(), torch=torch.__version__,
-        cuda=torch.version.cuda, cudnn=torch.backends.cudnn.version(),
-        gpu=torch.cuda.get_device_name(), driver=subprocess.check_output(
+        completed=False,
+        mode=args.mode,
+        config=report_config,
+        command=sys.argv,
+        source_commit=subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True
+        ).strip(),
+        python=platform.python_version(),
+        torch=torch.__version__,
+        cuda=torch.version.cuda,
+        cudnn=torch.backends.cudnn.version(),
+        gpu=torch.cuda.get_device_name(),
+        driver=subprocess.check_output(
             ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-            text=True).strip().splitlines()[0],
-        compiler_cache={key: os.environ.get(key) for key in
-                        ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR")},
+            text=True,
+        )
+        .strip()
+        .splitlines()[0],
+        compiler_cache={
+            key: os.environ.get(key)
+            for key in ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR")
+        },
         trajectory_sha256=hashlib.sha256(trajectory_path.read_bytes()).hexdigest(),
-        warmup_chunks=8, timed_chunks=32, metric="generation_to_prepared_host_uint8_rgb",
+        warmup_chunks=8,
+        timed_chunks=32,
+        metric="generation_to_prepared_host_uint8_rgb",
         note="Record cache state and competing workloads separately; not control-to-screen latency.",
     )
 
     def step():
-        result = session.step(CanonicalInputWindow(window=TimeWindow(start_s=0, end_s=.8)))
+        result = session.step(
+            CanonicalInputWindow(window=TimeWindow(start_s=0, end_s=0.8))
+        )
         return result, converter.prepare_result_frames(result)
 
     def hashes(frames):
@@ -154,8 +185,16 @@ def main() -> None:
 
         if compiled_layer is not None:
             rollout._compiled_refresh_layer = counted_layer
-        print(json.dumps({"phase": "initialized", "mode": args.mode,
-                          "startup_s": report["startup_s_including_hidden_compile"]}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "phase": "initialized",
+                    "mode": args.mode,
+                    "startup_s": report["startup_s_including_hidden_compile"],
+                }
+            ),
+            flush=True,
+        )
         for _ in range(8):
             step()
         wall_ms = []
@@ -164,8 +203,9 @@ def main() -> None:
             step()
             wall_ms.append((time.perf_counter() - started) * 1000)
         report["step_wall_ms"] = wall_ms
-        report["generation_ms"] = {f"p{p}": float(np.percentile(wall_ms, p))
-                                   for p in (50, 90, 95)}
+        report["generation_ms"] = {
+            f"p{p}": float(np.percentile(wall_ms, p)) for p in (50, 90, 95)
+        }
         session.reset()
         before_calls = compiled_calls
         frame_hashes = []
@@ -173,16 +213,25 @@ def main() -> None:
             result, frames = step()
             assert len(frames) == 8 and torch.isfinite(result.video_chunk).all().item()
             frame_hashes.extend(hashes(frames))
-        report.update(frame_sha256=frame_hashes, frames=len(frame_hashes), all_finite=True,
-                      quality_compiled_layer_calls=compiled_calls - before_calls)
-        expected_calls = ((args.frames // 8 - 6) * len(rollout._layer_list())
-                          if compiled_refresh else 0)
+        report.update(
+            frame_sha256=frame_hashes,
+            frames=len(frame_hashes),
+            all_finite=True,
+            quality_compiled_layer_calls=compiled_calls - before_calls,
+        )
+        expected_calls = (
+            (args.frames // 8 - 6) * len(rollout._layer_list())
+            if compiled_refresh
+            else 0
+        )
         assert report["quality_compiled_layer_calls"] == expected_calls
         session.reset()
         _, frames = step()
         report["reset_exact"] = hashes(frames) == frame_hashes[:8]
         assert report["reset_exact"]
-        session.switch_scene(dataclasses.replace(config, actions=args.output / "static-actions.npy"))
+        session.switch_scene(
+            dataclasses.replace(config, actions=args.output / "static-actions.npy")
+        )
         for _ in range(8):
             result, _ = step()
             assert torch.isfinite(result.video_chunk).all().item()
@@ -193,16 +242,32 @@ def main() -> None:
         if args.reference_quality:
             reference = json.loads(args.reference_quality.read_text())["frame_sha256"]
             report["reference_quality"] = str(args.reference_quality)
-            report["same_mode_reference_exact"] = frame_hashes == reference[:args.frames]
-            assert report["same_mode_reference_exact"], "Integrated path differs from same-mode reference"
+            report["same_mode_reference_exact"] = (
+                frame_hashes == reference[: args.frames]
+            )
+            assert report[
+                "same_mode_reference_exact"
+            ], "Integrated path differs from same-mode reference"
         report["completed"] = True
     finally:
         session.close()
         report["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
-        report["dynamo_counters"] = {k: dict(v) for k, v in torch._dynamo.utils.counters.items()}
-        (args.output / "quality.json").write_text(json.dumps(report, default=str, indent=2))
-    print(json.dumps({"completed": True, "mode": args.mode,
-                      "generation_ms": report["generation_ms"]}), flush=True)
+        report["dynamo_counters"] = {
+            k: dict(v) for k, v in torch._dynamo.utils.counters.items()
+        }
+        (args.output / "quality.json").write_text(
+            json.dumps(report, default=str, indent=2)
+        )
+    print(
+        json.dumps(
+            {
+                "completed": True,
+                "mode": args.mode,
+                "generation_ms": report["generation_ms"],
+            }
+        ),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

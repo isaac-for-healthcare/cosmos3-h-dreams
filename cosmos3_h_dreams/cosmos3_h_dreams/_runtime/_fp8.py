@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Experimental FP8 MLPs using the existing FlashDreams quantizer and GEMM."""
+"""FP8 MLPs using the existing FlashDreams quantizer and GEMM."""
 
 from pathlib import Path
 
@@ -17,7 +17,6 @@ from flashdreams.accelerated.quantization.linear import (
     WeightGranularity,
 )
 from flashdreams.accelerated.quantization.quantizer import Granularity, quantize
-
 
 RECIPE = "generator-mlp-fp8-e4m3-rowwise-v1"
 FP8 = torch.float8_e4m3fn
@@ -70,7 +69,9 @@ class FP8SwiGLU(nn.Module):
             return x.clone()
         with torch.cuda.device(x.device if x.is_cuda else -1):
             quantized, scale = quantize(x, FP8, Granularity.SLICE, axis=-1)
-            gate, up = self.gate_up(quantized, scale, out_dtype=x.dtype).chunk(2, dim=-1)
+            gate, up = self.gate_up(quantized, scale, out_dtype=x.dtype).chunk(
+                2, dim=-1
+            )
             # Make rounding explicit: Inductor otherwise removes the intermediate
             # BF16 SiLU rounding, moving values across the downstream FP8 bins.
             # Round once after the FP32 product in both modes.

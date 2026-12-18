@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Experimental NVFP4 packing with tensor scaling and 16-element FP8 blocks."""
+"""NVFP4 packing with tensor scaling and 16-element FP8 blocks."""
 
 import torch
 import triton as tr
