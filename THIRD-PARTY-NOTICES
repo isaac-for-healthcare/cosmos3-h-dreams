@@ -187,11 +187,20 @@ certifi 2026.10.23      MPL-2.0
 fsspec 2026.9.0        BSD-3-Clause
     https://github.com/fsspec/filesystem_spec
 
+httpx 0.29.0           BSD-3-Clause
+    https://github.com/encode/httpx
+
 idna 3.20             BSD-3-Clause
     https://github.com/kjd/idna
 
 multidict 6.9.1       Apache-2.0
     https://github.com/aio-libs/multidict
+
+onnx 1.24.0           Apache-2.0
+    https://github.com/onnx/onnx
+
+pydantic 2.14.4       MIT
+    https://github.com/pydantic/pydantic
 
 regendoc 0.9.0         MPL-2.0
     https://pypi.org/project/regendoc/0.9.0/
